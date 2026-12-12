@@ -1,0 +1,60 @@
+{
+  "version": 2,
+  "plan_id": "1111111111111111111111111111111111111111111111111111111111111111",
+  "snapshot_id": "2222222222222222222222222222222222222222222222222222222222222222",
+  "verdict": "PASS",
+  "checks": [
+    {
+      "id": "authorization-tests",
+      "snapshot_id": "2222222222222222222222222222222222222222222222222222222222222222",
+      "status": "PASS",
+      "evidence": "Verified the configured allow and deny cases for the changed workspace policy.",
+      "finding_refs": [],
+      "execution": {
+        "reference": "checks/run-123/authorization",
+        "tool": "python unittest",
+        "tool_version": "3.11.9",
+        "outcome": "passed",
+        "exit_code": 0,
+        "artifacts": [{"reference": "checks/run-123/authorization.txt", "sha256": "3333333333333333333333333333333333333333333333333333333333333333"}]
+      }
+    }
+  ],
+  "reviews": [
+    {
+      "reviewer": "primary-reviewer",
+      "role": "primary",
+      "snapshot_id": "2222222222222222222222222222222222222222222222222222222222222222",
+      "status": "PASS",
+      "evidence": "Traced the report authorization change from caller to storage query.",
+      "finding_refs": [],
+      "execution": {
+        "reference": "reviews/run-123/primary",
+        "tool": "Human source review",
+        "tool_version": "review procedure 2.1",
+        "outcome": "passed",
+        "exit_code": null,
+        "artifacts": [{"reference": "reviews/run-123/primary.txt", "sha256": "4444444444444444444444444444444444444444444444444444444444444444"}]
+      },
+      "coverage": [{"path": "auth/report.py", "status": "reviewed", "boundaries": ["authorization"], "evidence": "Read the full guard and its storage caller."}]
+    },
+    {
+      "reviewer": "independent-reviewer",
+      "role": "independent",
+      "snapshot_id": "2222222222222222222222222222222222222222222222222222222222222222",
+      "status": "PASS",
+      "evidence": "Independently checked actor, workspace and resource binding against the contract.",
+      "finding_refs": [],
+      "execution": {
+        "reference": "reviews/run-123/independent",
+        "tool": "Human source review",
+        "tool_version": "review procedure 2.1",
+        "outcome": "passed",
+        "exit_code": null,
+        "artifacts": [{"reference": "reviews/run-123/independent.txt", "sha256": "5555555555555555555555555555555555555555555555555555555555555555"}]
+      },
+      "coverage": [{"path": "auth/report.py", "status": "reviewed", "boundaries": ["authorization"], "evidence": "Checked authorization for the permitted and denied actor cases."}]
+    }
+  ],
+  "findings": []
+}

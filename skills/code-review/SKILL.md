@@ -1,26 +1,26 @@
 ---
 name: code-review
-description: "Review the changes since a fixed point (commit, branch, tag, or merge-base) along two axes: Standards (does the code follow this repo's documented coding standards?) and Spec (does the code match what the originating issue/spec asked for?). Runs both reviews in parallel sub-agents and reports them side by side. Use when the user wants to review a branch, a PR, work-in-progress changes, or asks to \"review since X\"."
+description: "Review committed changes in a branch, PR, or Git commit range along two axes: repository standards and the originating spec. Use parallel read-only reviewers when authorized. Route staged and working-tree reviews to code-quality-gate."
 ---
 
-Two-axis review of the diff between `HEAD` and a fixed point the user supplies:
+Two-axis review of a pinned committed diff:
 
 - **Standards**: does the code conform to this repo's documented coding standards?
 - **Spec**: does the code faithfully implement the originating issue / spec?
 
-Both axes run as **parallel sub-agents** so they don't pollute each other's context, then this skill aggregates their findings.
+Review both axes independently when authorized and supported. When delegation is unavailable, review both axes directly and label the result as direct. When a quality gate requires an independent review, report the missing evidence.
 
-The issue tracker should have been provided to you. If not, tell the user to run `/setup-matt-pocock-skills`.
+Use the project's configured tracker if available. A PR description, supplied brief, or local spec can provide the requirements. When no spec is available, record that gap. For staged and working-tree changes, follow [code-quality-gate](../code-quality-gate/SKILL.md) with the same two review axes and a frozen candidate.
 
 ## Process
 
 ### 1. Pin the fixed point
 
-Whatever the user said is the fixed point (a commit SHA, branch name, tag, `main`, `HEAD~5`, etc.). If they didn't specify one, ask for it.
+Use the actual PR target or the comparison base supplied by the user. Resolve that ref and the candidate ref to full commit SHAs. Resolve the merge base between those SHAs and record all three. Ask for a base if the repository, PR, and brief establish none.
 
-Capture the diff command once: `git diff <fixed-point>...HEAD` (three-dot, so the comparison is against the merge-base). Also note the list of commits via `git log <fixed-point>..HEAD --oneline`.
+Capture `git --no-replace-objects diff <merge-base-sha> <candidate-sha> --` and `git --no-replace-objects log --oneline <merge-base-sha>..<candidate-sha>`. Read both sides from those objects or detached snapshots with replacement refs disabled. Use unrelated working-tree changes as supplementary context only when the review scope permits it.
 
-Before going further, confirm the fixed point resolves (`git rev-parse <fixed-point>`) and the diff is non-empty. A bad ref or empty diff should fail here, not inside two parallel sub-agents.
+Confirm the refs resolve and the diff contains the requested changes before handing it to a reviewer. Stop on a bad ref or scope mismatch.
 
 ### 2. Identify the spec source
 
@@ -29,7 +29,7 @@ Look for the originating spec, in this order:
 1. Issue references in the commit messages (`#123`, `Closes #45`, GitLab `!67`, etc.), fetched via the workflow in the tracker doc.
 2. A path the user passed as an argument.
 3. A spec file under `docs/`, `specs/`, or `.scratch/` matching the branch name or feature.
-4. If nothing is found, ask the user where the spec is. If they say there isn't one, the **Spec** sub-agent will skip and report "no spec available".
+4. If nothing is found and the requirement matters to readiness, request the missing spec. Otherwise report "no spec available" and use the evidence already supplied.
 
 ### 3. Identify the standards sources
 
@@ -55,21 +55,21 @@ Each smell reads *what it is* → *how to fix*; match it against the diff:
 - **Middle Man**: a class or function that mostly just delegates onward. → cut it, call the real target direct.
 - **Refused Bequest**: a subclass or implementer that ignores or overrides most of what it inherits. → drop the inheritance, use composition.
 
-### 4. Spawn both sub-agents in parallel
+### 4. Review both axes
 
-Issue both sub-agent calls together, in the foreground, and aggregate the reports they return.
+When delegation is authorized, give both read-only reviewers the same full SHAs and diff. Size their output budgets to the diff. Keep every material finding and note any unread path or truncated output. Split the diff by behavior and collect missing material findings before declaring completion.
 
 **Standards sub-agent prompt** should include:
 
 - The full diff command and commit list.
 - The list of standards-source files you found in step 3, **plus the smell baseline from step 3** pasted in full (the sub-agent has no other access to it).
-- The brief: "Report, per file/hunk where relevant, (a) every place the diff violates a documented standard: cite the standard (file + the rule); and (b) any baseline smell you spot: name it and quote the hunk. Distinguish hard violations from judgement calls: documented-standard breaches can be hard, but baseline smells are always judgement calls, and a documented repo standard overrides the baseline. Skip anything tooling enforces. Under 400 words."
+- The brief: "Report documented standards violations with the relevant rule and changed lines. Report meaningful smells as judgments, with a concrete maintenance cost. Apply repository standards first. Skip diagnostics the configured tools already cover."
 
 **Spec sub-agent prompt** should include:
 
 - The diff command and commit list.
 - The path or fetched contents of the spec.
-- The brief: "Report: (a) requirements the spec asked for that are missing or partial; (b) behaviour in the diff that wasn't asked for (scope creep); (c) requirements that look implemented but where the implementation looks wrong. Quote the spec line for each finding. Under 400 words."
+- The brief: "Report unmet or partially met requirements, added behavior outside the request, and incorrect implementations. Cite the requirement and the relevant source for each finding."
 
 If the spec is missing, skip the Spec sub-agent and note this in the final report.
 

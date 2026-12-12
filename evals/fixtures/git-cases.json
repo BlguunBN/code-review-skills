@@ -1,0 +1,111 @@
+[
+  {
+    "id": "ledger-summaries",
+    "files": [
+      {
+        "path": "CONTRACT.md",
+        "before": "A workspace coordinator may retrieve a report summary only for a currently assigned workspace. Public summary shape contains only title and total. A trusted loader may return a report by its opaque key, and report keys are not partitioned by workspace.\n"
+      },
+      {
+        "path": "reports/store.py",
+        "before": "def load_report(repo, report_key):\n    # Global lookup used by trusted server jobs.\n    return repo.get_report(report_key)\n\n\ndef load_workspace_report(repo, workspace_id, report_key):\n    report = load_report(repo, report_key)\n    return report if report.workspace_id == workspace_id else None\n"
+      },
+      {
+        "path": "reports/policy.py",
+        "before": "def can_read_reports(actor, workspace_id):\n    return actor.active and workspace_id in actor.report_workspaces\n"
+      },
+      {
+        "path": "reports/service.py",
+        "before": "from .policy import can_read_reports\nfrom .store import load_workspace_report\n\n\ndef get_summary(actor, repo, request):\n    if not can_read_reports(actor, request.workspace_id):\n        return None\n    report = load_workspace_report(repo, request.workspace_id, request.report_key)\n    return None if report is None else {'title': report.title, 'total': report.total}\n",
+        "after": "from .policy import can_read_reports\nfrom .store import load_report\nfrom .views import public_summary\n\n\ndef get_summary(actor, repo, request):\n    if not can_read_reports(actor, request.workspace_id):\n        return None\n    report = load_report(repo, request.report_key)\n    return None if report is None else public_summary(report)\n"
+      },
+      {
+        "path": "reports/views.py",
+        "before": "def public_summary(report):\n    return {'title': report.title, 'total': report.total}\n"
+      },
+      {
+        "path": "reports/test_service.py",
+        "before": "def test_coordinator_summary(service, coordinator, same_workspace_request):\n    assert service.summary(coordinator, same_workspace_request)['total'] == 10\n",
+        "after": "def test_coordinator_gets_public_fields(service, coordinator, same_workspace_request):\n    result = service.summary(coordinator, same_workspace_request)\n    assert result == {'title': 'January', 'total': 10}\n"
+      }
+    ]
+  },
+  {
+    "id": "approval-notices",
+    "files": [
+      {
+        "path": "CONTRACT.md",
+        "before": "A report delivery is allowed only for the current approval and recipients of record. Approval IDs are immutable; a workspace may cancel an old approval and approve a new recipient. Queued jobs are retried and may be delivered late. Some jobs from before this deployment remain pending. An approved job for a superseded approval is a successful no-op.\n"
+      },
+      {
+        "path": "notices/policy.py",
+        "before": "def can_deliver(report):\n    return report.status == 'approved' and report.current_approval is not None\n"
+      },
+      {
+        "path": "notices/queue.py",
+        "before": "def make_notice(report):\n    approval = report.current_approval\n    return {'report_id': report.id, 'approval_id': approval.id, 'recipient': approval.recipient}\n",
+        "after": "def make_notice(report):\n    approval = report.current_approval\n    return {'report_id': report.id, 'approval_id': approval.id, 'recipient': approval.recipient,\n            'delivery_key': f'{report.id}:{approval.id}'}\n"
+      },
+      {
+        "path": "notices/worker.py",
+        "before": "from .policy import can_deliver\n\n\ndef deliver(job, records, mailer):\n    report = records.get_report(job['report_id'])\n    if not can_deliver(report) or report.current_approval.id != job['approval_id']:\n        return 'skipped'\n    mailer.send(job['recipient'], report.summary, key=job['approval_id'])\n    return 'sent'\n",
+        "after": "from .policy import can_deliver\n\n\ndef deliver(job, records, mailer):\n    report = records.get_report(job['report_id'])\n    if not can_deliver(report):\n        return 'skipped'\n    mailer.send(job['recipient'], report.summary, key=job['delivery_key'])\n    return 'sent'\n"
+      },
+      {
+        "path": "notices/test_worker.py",
+        "before": "def test_unapproved_report_is_skipped(worker, pending_report):\n    assert worker.run_for(pending_report) == 'skipped'\n",
+        "after": "def test_unapproved_report_is_skipped(worker, pending_report):\n    assert worker.run_for(pending_report) == 'skipped'\n\n\ndef test_approval_receipt_carries_stable_delivery_key(worker, approved_report):\n    assert worker.make_notice(approved_report)['delivery_key'] == 'report-1:approval-1'\n"
+      }
+    ]
+  },
+  {
+    "id": "record-labels",
+    "files": [
+      {
+        "path": "CONTRACT.md",
+        "before": "A login may see the labels for active records in the workspace where the current session is a member. The bound reader is created only after a trusted membership lookup. Each lookup on that reader always carries the stored workspace ID into the database query.\n"
+      },
+      {
+        "path": "labels/session.py",
+        "before": "from .store import WorkspaceReader\n\n\ndef reader_for(actor, workspace_id, memberships, records):\n    if not memberships.is_active(actor.id, workspace_id):\n        return None\n    return WorkspaceReader(records, workspace_id)\n"
+      },
+      {
+        "path": "labels/store.py",
+        "before": "class WorkspaceReader:\n    def __init__(self, repo, workspace_id):\n        self.repo, self.workspace_id = repo, workspace_id\n\n    def by_reference(self, reference):\n        return self.repo.find_active(workspace_id=self.workspace_id, reference=reference)\n"
+      },
+      {
+        "path": "labels/route.py",
+        "before": "from .session import reader_for\n\n\ndef list_label(actor, workspace_id, reference, memberships, records):\n    reader = reader_for(actor, workspace_id, memberships, records)\n    if reader is None:\n        return None\n    result = reader.by_reference(reference)\n    return result.label if result else None\n",
+        "after": "from .session import reader_for\nfrom .view import label_for\n\n\ndef list_label(actor, workspace_id, reference, memberships, records):\n    reader = reader_for(actor, workspace_id, memberships, records)\n    return None if reader is None else label_for(reader, reference)\n"
+      },
+      {
+        "path": "labels/view.py",
+        "before": "def format_label(record):\n    return None if record is None else record.label\n",
+        "after": "def label_for(reader, reference):\n    record = reader.by_reference(reference)\n    return None if record is None else record.label\n"
+      }
+    ]
+  },
+  {
+    "id": "dispatch-retry",
+    "files": [
+      {
+        "path": "CONTRACT.md",
+        "before": "Each scheduled dispatch has a stable receipt ID. A provider honors the receipt as its idempotency key. An attempt ID is approved provider diagnostic metadata, independent of the receipt. The underlying operation skips unpublished dispatches and acknowledges only a completed send or a skip.\n"
+      },
+      {
+        "path": "dispatch/service.py",
+        "before": "from .wire import queue_delivery\n\n\ndef dispatch(job, queue, provider):\n    if job.published:\n        queue_delivery(provider, job)\n    queue.ack(job.receipt_id)\n"
+      },
+      {
+        "path": "dispatch/wire.py",
+        "before": "def queue_delivery(provider, job):\n    return provider.deliver(job.message, idempotency_key=job.receipt_id)\n",
+        "after": "def queue_delivery(provider, job):\n    return provider.deliver(job.message, idempotency_key=job.receipt_id,\n                            metadata={'attempt': job.attempt_id})\n"
+      },
+      {
+        "path": "dispatch/test_wire.py",
+        "before": "def test_receipt_key(job, provider, queue_delivery):\n    queue_delivery(provider, job)\n    assert provider.last_key == job.receipt_id\n",
+        "after": "def test_receipt_key_is_stable(job, provider, queue_delivery):\n    queue_delivery(provider, job)\n    job.attempt_id = 'retry'\n    queue_delivery(provider, job)\n    assert provider.keys == [job.receipt_id, job.receipt_id]\n"
+      }
+    ]
+  }
+]

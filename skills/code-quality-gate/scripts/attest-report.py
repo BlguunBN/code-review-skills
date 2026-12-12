@@ -1,0 +1,210 @@
+#!/usr/bin/env python3
+"""Operator-side trusted evidence producer.
+
+Run by an operator who is separate from the implementation agent. Verifies
+that every declared execution artifact exists under the run directory with a
+matching SHA-256, recomputes the finding inventory for parser-backed tools
+(including occurrences) from the raw bytes, and only then signs the report.
+
+Executions whose tool has no parser (for example supabase db lint or custom
+operator commands) are NOT silently attested. The operator must name them
+explicitly with --accept-unvalidated <reference>. Every attested reference
+is recorded; nothing is attested by omission.
+
+Optionally adds a provenance HMAC over the attestation body when
+--require-provenance is given and the key is supplied through an environment
+variable. The verifier recomputes it with --require-attestation-hmac.
+"""
+import argparse
+import hashlib
+import hmac
+import importlib.util
+import json
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+spec = importlib.util.spec_from_file_location("review_gate_cli", HERE / "review.py")
+review = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(review)
+
+SEVERITY_RANK = review.SEVERITY_ORDER
+
+
+def fail(message):
+    print(f"attest: {message}", file=sys.stderr)
+    raise SystemExit(2)
+
+
+def confined_artifact(run_dir, reference):
+    path = (run_dir / reference).resolve()
+    if run_dir.resolve() not in path.parents:
+        fail(f"artifact {reference} escapes the run directory")
+    return path
+
+
+def inventory_for(tool, raw_bytes, repo):
+    parser = review.PARSERS.get(tool)
+    try:
+        data = json.loads(raw_bytes.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError) as error:
+        fail(f"{tool} artifact is not valid JSON ({error})")
+    try:
+        return parser(data, repo), data
+    except ValueError as error:
+        fail(f"{tool} artifact failed schema validation ({error})")
+
+
+def occurrence_set(finding):
+    return {(item.get("line"), item.get("source")) for item in finding.get("occurrences", [])}
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("report", help="review report JSON to attest")
+    parser.add_argument("--run-dir", required=True, help="run directory holding plan.json and raw artifacts")
+    parser.add_argument("--repo", default=".", help="repository the executions ran against")
+    parser.add_argument("--registry", help="optional finding registry JSON bound into the attestation")
+    parser.add_argument("--issuer", required=True, help="operator identity recorded in the attestation")
+    parser.add_argument("--output", help="attestation output path (default stdout)")
+    parser.add_argument("--accept-unvalidated", action="append", default=[],
+                        metavar="REFERENCE",
+                        help="execution reference whose tool has no parser; attested on operator trust")
+    parser.add_argument("--accept-state", action="append", default=[],
+                        metavar="FINGERPRINT",
+                        help="finding fingerprint whose triaged state (resolved/refuted/confirmed) the operator accepts")
+    parser.add_argument("--require-provenance", action="store_true",
+                        help="add provenance_hmac using the key from --provenance-key-env")
+    parser.add_argument("--provenance-key-env", default="GATE_ATTESTATION_KEY",
+                        help="environment variable holding the provenance HMAC key")
+    args = parser.parse_args(argv)
+
+    run_dir = Path(args.run_dir).resolve()
+    repo = Path(args.repo).resolve()
+    report_path = Path(args.report).resolve()
+    if not report_path.name.startswith("report") or report_path.parent != run_dir:
+        fail("report must be report.json inside the run directory")
+    report_bytes = report_path.read_bytes()
+    try:
+        report = json.loads(report_bytes.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError) as error:
+        fail(f"report is not valid JSON ({error})")
+    plan_path = run_dir / "plan.json"
+    if not plan_path.is_file():
+        fail("run directory has no plan.json")
+    plan = json.loads(plan_path.read_text(encoding="utf-8"))
+    if report.get("plan_id") != plan["plan_id"] or report.get("snapshot_id") != plan["snapshot_id"]:
+        fail("report plan_id/snapshot_id do not match plan.json")
+
+    findings = {item["fingerprint"]: item for item in report.get("findings", [])}
+    accepted = set(args.accept_unvalidated)
+    accept_state = set(args.accept_state)
+    verified = []
+    for section in ("checks", "reviews"):
+        for entry in report.get(section, []):
+            execution = entry.get("execution")
+            if not execution:
+                continue
+            reference = execution["reference"]
+            tool = execution.get("tool")
+            tool_parser = review.PARSERS.get(tool)
+            check_id = entry.get("id") or (f"review:{entry.get('reviewer')}" if section == "reviews" else None)
+            mapped = review.CHECK_TO_TOOL.get(check_id) if check_id else None
+            parser_backed = bool(tool_parser or mapped)
+            if parser_backed and reference in accepted:
+                fail(f"{reference} is parser-backed; --accept-unvalidated does not apply to it")
+            if parser_backed:
+                for artifact in execution.get("artifacts", []):
+                    path = confined_artifact(run_dir, artifact["reference"])
+                    if not path.is_file():
+                        fail(f"{reference} artifact {artifact['reference']} is missing")
+                    if hashlib.sha256(path.read_bytes()).hexdigest() != artifact["sha256"]:
+                        fail(f"{reference} artifact {artifact['reference']} hash mismatch")
+                if execution.get("outcome") == "error":
+                    if entry.get("finding_refs"):
+                        fail(f"{reference} error-outcome execution carries finding references")
+                    print(f"attest: NOTE {reference} attested as a failed execution without inventory "
+                          f"(outcome error)", file=sys.stderr)
+                else:
+                    if tool_parser is None or (mapped and mapped != tool):
+                        fail(f"{reference} maps to parser-backed tool {mapped or tool} but execution tool is {tool}")
+                    if review.version_compatible(tool, execution.get("tool_version")) is not True:
+                        fail(f"{reference} tool version {execution.get('tool_version')} is outside the supported range")
+                    json_artifacts = [item for item in execution.get("artifacts", [])
+                                      if item["reference"].endswith(".json")]
+                    if not json_artifacts:
+                        fail(f"{reference} has no JSON artifact to recompute its inventory from")
+                    raw_findings = []
+                    raw_datas = []
+                    for artifact in json_artifacts:
+                        path = confined_artifact(run_dir, artifact["reference"])
+                        parsed, data = inventory_for(tool, path.read_bytes(), repo)
+                        raw_findings.extend(parsed)
+                        raw_datas.append(data)
+                    recomputed = {item["fingerprint"]: item for item in review.dedupe(raw_findings)}
+                    recorded_refs = set(entry.get("finding_refs", []))
+                    if set(recomputed) != recorded_refs:
+                        fail(f"{reference} recorded finding_refs do not match the recomputed inventory")
+                    for fingerprint in recorded_refs:
+                        if fingerprint not in findings:
+                            fail(f"{reference} finding {fingerprint} is missing from the report")
+                        expected = recomputed[fingerprint]
+                        recorded = findings[fingerprint]
+                        if recorded.get("severity") != expected["severity"] or recorded.get("category") != expected["category"]:
+                            fail(f"{reference} finding {fingerprint} severity/category differ from raw evidence")
+                        if occurrence_set(recorded) != occurrence_set(expected):
+                            fail(f"{reference} finding {fingerprint} occurrences differ from raw evidence")
+                        if recorded.get("state") != expected["state"] and fingerprint not in accept_state:
+                            fail(f"{reference} finding {fingerprint} state differs from raw evidence; "
+                                 f"pass --accept-state {fingerprint} only on operator trust")
+                        if fingerprint not in accept_state and recorded.get("blocking") != review.gate.blocking(recorded):
+                            fail(f"{reference} finding {fingerprint} blocking flag differs from policy")
+                    if section == "reviews":
+                        evidence_paths = set()
+                        for data in raw_datas:
+                            evidence_paths.update(review.extract_coverage_paths(data, repo))
+                        evidence_paths &= set(plan.get("paths", []))
+                        reported_paths = {item.get("path") for item in entry.get("coverage", [])}
+                        if not reported_paths <= evidence_paths:
+                            fail(f"{reference} reported coverage exceeds paths present in tool evidence")
+            elif reference in accepted:
+                for artifact in execution.get("artifacts", []):
+                    path = confined_artifact(run_dir, artifact["reference"])
+                    if not path.is_file():
+                        fail(f"{reference} artifact {artifact['reference']} is missing")
+                    if hashlib.sha256(path.read_bytes()).hexdigest() != artifact["sha256"]:
+                        fail(f"{reference} artifact {artifact['reference']} hash mismatch")
+                print(f"attest: WARNING {reference} attested without inventory validation "
+                      f"(operator --accept-unvalidated)", file=sys.stderr)
+            else:
+                fail(f"{reference} uses unvalidated tool {tool}; pass --accept-unvalidated {reference} "
+                     f"only on operator trust, or provide a parser for it")
+            verified.append(reference)
+
+    attestation = {"version": 1, "issuer": args.issuer, "plan_id": plan["plan_id"],
+                   "report_sha256": hashlib.sha256(report_bytes).hexdigest(),
+                   "registry_sha256": None, "verified_runs": sorted(set(verified))}
+    if args.registry:
+        registry_bytes = Path(args.registry).read_bytes()
+        attestation["registry_sha256"] = hashlib.sha256(registry_bytes).hexdigest()
+    if args.require_provenance:
+        import os
+        key = os.environ.get(args.provenance_key_env, "")
+        if not key:
+            fail(f"provenance key environment variable {args.provenance_key_env} is not set")
+        bound = {"plan_id": attestation["plan_id"], "report_sha256": attestation["report_sha256"],
+                 "registry_sha256": attestation["registry_sha256"],
+                 "verified_runs": attestation["verified_runs"],
+                 "issuer": attestation["issuer"], "version": attestation["version"]}
+        attestation["provenance_hmac"] = hmac.new(
+            key.encode(), review.gate.encoded(bound), hashlib.sha256).hexdigest()
+    text = json.dumps(attestation, indent=2, sort_keys=True) + "\n"
+    if args.output:
+        Path(args.output).write_text(text, encoding="utf-8")
+    else:
+        sys.stdout.write(text)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
