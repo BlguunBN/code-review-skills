@@ -5,7 +5,7 @@ The gate requires Python 3.11+ and Git. Call [the verifier](../scripts/verify-re
 ## Capture one review plan
 
 ```sh
-python /path/to/verify-report.py plan --scope committed --base origin/dev --candidate HEAD --profile /trusted/review-policy.json
+python /path/to/verify-report.py plan --strict --scope committed --base origin/dev --candidate HEAD --profile /trusted/review-policy.json --policy-sha256 "$TRUSTED_POLICY_SHA256"
 ```
 
 Use the actual PR target. `committed` resolves the target, merge base, and candidate commits. Read those Git objects with `git --no-replace-objects` or use a detached read-only checkout with replacement refs disabled. For a standard branch review, verify with the current branch head and target so movement invalidates the plan. Pin refs to immutable SHAs inside reviewer briefs.
@@ -17,13 +17,24 @@ Use the actual PR target. `committed` resolves the target, merge base, and candi
 
 ## Record evidence and run the gate
 
-Use [the JSON schema](../schemas/review-report.json). Copy `snapshot_id` and `plan_id` from `plan`. Each check and review carries the same `snapshot_id` and a nonempty evidence reference. Give each reviewer a distinct ID. `PASS` on a reviewer record means the review finished, with its concerns collected in `findings`. Record each changed path in `coverage`, including deletions. A required path with an omitted or missing review blocks readiness. See the [review protocol](review-protocol.md) for finding and verdict rules.
+Use [the report schema](../schemas/review-report.json) and [example report](examples/review-report.json). Copy `snapshot_id` and `plan_id` from `plan`. Each check and review records the same snapshot and a reference to its evidence. An execution record gives the tool and version, unique run reference, normalized outcome, exit code (null for services without one), and artifact references with SHA-256 hashes. Normalize scanner exits using the installed tool's semantics. Use `findings` as the outcome when a run returned findings and record their fingerprints in `finding_refs`, including findings you later refute. Record infrastructure errors as `INCOMPLETE` with the `error` outcome.
+
+Place coverage on each reviewer record. A `PASS` review means the reviewer finished; findings are tracked separately. Primary reviews must cover every changed path. Completed independent reviews must collectively cover every path and boundary pair in the plan's `independent_boundaries`. Record an evidence reference for each pair. When a high-risk surface is added explicitly, all changed paths are in its independent scope. Explicit high risk or a trusted `high_risk_paths` rule adds the applicable paths under `change-wide`. An omitted path, path-only claim for a required boundary, or incomplete review cannot substitute for a completed review of that pair.
+
+Use `verify` without `--strict` while drafting. A `PASS` in this mode means the report is internally consistent and fresh. Its output says `verification.mode: consistency-only` and `execution_evidence: unauthenticated`.
+
+For a pre-PR gate, require a trusted policy digest and external attestation digest passed by an operator or protected workflow. When a registry is used, pin it too.
 
 ```sh
-python /path/to/verify-report.py verify /tmp/review-report.json --scope committed --base origin/dev --candidate HEAD --profile /trusted/review-policy.json --registry /trusted/known-findings.json
+python /path/to/verify-report.py verify /tmp/review-report.json --strict --scope committed --base origin/dev --candidate HEAD \
+  --profile /trusted/review-policy.json --policy-sha256 "$TRUSTED_POLICY_SHA256" \
+  --attestation /trusted/review-attestation.json --attestation-sha256 "$TRUSTED_ATTESTATION_SHA256" \
+  --registry /trusted/known-findings.json --registry-sha256 "$TRUSTED_REGISTRY_SHA256"
 ```
 
-Exit status `0` means current report and required evidence support `PASS`. Exit `1` means a valid `FAIL` or `INCOMPLETE` report. Exit `2` means invalid input, stale evidence, policy mismatch, or an inconsistent verdict. High-risk readiness always requires an independent review. Required checks come from the trusted profile. A profile can require a registry. A repository without a profile should still run and report its documented checks.
+Exit `0` means the report supports `PASS` in the selected mode. Exit `1` means a valid `FAIL` or `INCOMPLETE` report. Exit `2` means invalid input, stale evidence, a trust mismatch, or an inconsistent verdict. Optional failed or incomplete checks remain visible in `optional_check_failures`. Confirmed material findings block even when the detecting check was optional. Unverified material findings leave readiness incomplete. A security finding of medium severity or higher is material. An explicit blocking flag also makes a finding material.
+
+V2.1 accepts report version 2. Regenerate V2 plans and convert old reports using the new schema. Existing version 1 finding registries remain readable.
 
 ## Persist findings
 
@@ -31,6 +42,17 @@ Give each root cause its own stable `rule`, repo-relative `path`, and `symbol` o
 
 Create a trusted registry with `{"version":1,"findings":[]}`. `registry <report> ... --registry <previous>` emits a merged registry to stdout after validating the report against the current plan. Write it to a separate file first, inspect changes, then replace the prior registry. Never redirect output over the input registry. Omission of any still-open entry makes readiness incomplete. Recheck prior open findings against the current candidate. Use `resolved` or `refuted` with evidence when closure is justified.
 
-## Trust the inputs before enforcing the output
+## Authenticate evidence outside the verifier
 
-The verifier checks structure, consistency, current Git content, required checks, independence records, and persisted findings. It cannot authenticate a reviewer, establish that quoted evidence is true, or prevent a producer from fabricating a report. Run readiness checks with a trusted copy of the script, profile, registry, and required-evidence producers. A candidate-controlled verifier, registry, or report alone is insufficient for adversarial CI. Publish a required GitHub check only from your trusted job or app. Keep human merge approvals under the project's existing policy. [GitHub required checks](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets#require-status-checks-to-pass-before-merging)
+Have the trusted producer authenticate the reviewer or check runner, check the evidence artifacts and their hashes, and compare the complete results, coverage, and finding inventory to the report. The resulting attestation has the following fields:
+
+| Field | Value |
+| --- | --- |
+| `version` | `1` |
+| `issuer` | Identity of the trusted producer |
+| `plan_id` | ID of the strict plan |
+| `report_sha256` | SHA-256 of the exact report bytes |
+| `registry_sha256` | SHA-256 of the registry used, or `null` |
+| `verified_runs` | The exact set of execution references in the report |
+
+Strict mode checks these bindings and reports `execution_evidence: externally-attested`. It never fetches artifacts, authenticates identities itself, or proves that a producer evaluated the artifacts correctly. A SHA-256 protects integrity only when its expected value arrives through a trusted channel. Do not derive expected digests from candidate-provided files or metadata. Use verified CI outputs, a trusted operator, or an existing signature verification step to establish provenance. Keep the verifier itself outside candidate control for a required check. Human merge approvals remain part of the project's policy. [GitHub required checks](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets#require-status-checks-to-pass-before-merging)

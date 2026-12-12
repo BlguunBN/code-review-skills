@@ -33,6 +33,7 @@ ROUTES = {
     "secrets": ("secret-scan",), "supply-chain": ("dependency-scan",), "ci": ("workflow-analysis",),
 }
 SCOPE = ("committed", "staged", "working")
+SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
 def require(condition, message):
@@ -117,8 +118,12 @@ def unique_pairs(pairs):
     return result
 
 
-def read_json(path):
-    return json.loads(Path(path).read_text(encoding="utf-8-sig"), object_pairs_hook=unique_pairs)
+def read_document(path, trusted_sha=None):
+    raw = Path(path).read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+    if trusted_sha is not None:
+        require(SHA256.fullmatch(trusted_sha) and digest == trusted_sha, f"trusted SHA-256 mismatch: {path}")
+    return json.loads(raw.decode("utf-8-sig"), object_pairs_hook=unique_pairs), digest
 
 
 def keys(value, required, label, optional=()):
@@ -135,10 +140,10 @@ def strings(values, label):
     return values
 
 
-def load_policy(path):
+def load_policy(path, trusted_sha):
     if path is None:
         return {"version": 1}
-    policy = read_json(path)
+    policy, _ = read_document(path, trusted_sha)
     keys(policy, ("version",), "profile", ("required_checks", "surface_checks", "high_risk_paths", "surfaces", "require_registry"))
     require(type(policy["version"]) is int and policy["version"] == 1, "unsupported profile version")
     for name in ("required_checks", "high_risk_paths"):
@@ -158,15 +163,20 @@ def matches(path, pattern):
 
 
 def make_plan(args):
+    require(not args.strict or (args.profile and args.policy_sha256), "strict mode requires --profile and --policy-sha256")
+    require(not args.policy_sha256 or args.profile, "--policy-sha256 requires --profile")
+    policy = load_policy(args.profile, args.policy_sha256)
     state, paths = snapshot(args)
-    policy = load_policy(args.profile)
-    surfaces = set(args.surface)
+    routed = {}
     for name, patterns in SURFACES.items():
         rules = (*patterns, *policy.get("surfaces", {}).get(name, []))
-        if any(matches(path.lower(), pattern.lower()) for path in paths for pattern in rules):
-            surfaces.add(name)
-    high_path = any(matches(path, rule) for path in paths for rule in policy.get("high_risk_paths", []))
-    risk = "high" if high_path or surfaces & HIGH_SURFACES else args.min_risk
+        routed[name] = [path for path in paths if any(matches(path.lower(), rule.lower()) for rule in rules)]
+    surfaces = set(args.surface) | {name for name, matched in routed.items() if matched}
+    high_paths = [path for path in paths if any(matches(path, rule) for rule in policy.get("high_risk_paths", []))]
+    boundaries = {name: paths if name in args.surface else routed[name] for name in surfaces & HIGH_SURFACES}
+    if high_paths or args.min_risk == "high":
+        boundaries["change-wide"] = paths if args.min_risk == "high" else high_paths
+    risk = "high" if boundaries else args.min_risk
     default_risk = "low" if paths and all(PurePosixPath(p).suffix in {".md", ".txt", ".po"} for p in paths) else "standard"
     risk = max(risk, default_risk, args.min_risk, key=RISKS.index)
     checks = set(policy.get("required_checks", []))
@@ -177,9 +187,10 @@ def make_plan(args):
         mode = "ARCHITECTURE"
     plan = {
         "snapshot": state, "snapshot_id": fingerprint(state), "policy_id": fingerprint(policy),
+        "strict": args.strict, "trusted_policy_sha256": args.policy_sha256,
         "risk": risk, "mode": mode, "surfaces": sorted(surfaces), "paths": paths,
         "suggested_checks": sorted({check for surface in surfaces for check in ROUTES[surface]}),
-        "required_checks": sorted(checks), "require_independent": risk == "high",
+        "required_checks": sorted(checks), "require_independent": risk == "high", "independent_boundaries": boundaries,
         "require_registry": policy.get("require_registry", False),
     }
     return {**plan, "plan_id": fingerprint(plan)}
@@ -196,7 +207,7 @@ def finding_id(item):
 
 def validate_finding(item):
     text_fields = ("rule", "symbol", "title", "impact", "evidence", "remediation")
-    keys(item, (*text_fields, "fingerprint", "path", "line", "severity", "state", "blocking"), "finding", ("cwe",))
+    keys(item, (*text_fields, "fingerprint", "path", "line", "severity", "state", "blocking"), "finding", ("cwe", "category"))
     require(all(nonempty(item[field]) for field in text_fields) and relative_path(item["path"]), "invalid finding text or path")
     require(type(item["line"]) is int and item["line"] > 0, "invalid finding line")
     require(item["severity"] in ("critical", "high", "medium", "low", "info"), "invalid severity")
@@ -204,10 +215,13 @@ def validate_finding(item):
     require(type(item["blocking"]) is bool and item["fingerprint"] == finding_id(item), "invalid finding fingerprint or blocking flag")
     if "cwe" in item:
         require(isinstance(item["cwe"], str) and re.fullmatch(r"CWE-[1-9][0-9]*", item["cwe"]), "invalid CWE identifier")
+    if "category" in item:
+        require(item["category"] in ("security", "quality"), "invalid finding category")
 
 
 def blocking(issue):
-    return issue["blocking"] or issue["severity"] in ("critical", "high")
+    security = issue.get("category") == "security" or "cwe" in issue
+    return issue["blocking"] or issue["severity"] in ("critical", "high") or (security and issue["severity"] == "medium")
 
 
 def open_blocker(issue):
@@ -224,49 +238,104 @@ def by_key(items, key, validator):
     return result
 
 
-def validate_evidence(item, name, snapshot_id):
-    optional = ("role",) if name == "reviewer" else ()
-    keys(item, (name, "snapshot_id", "status", "evidence", *optional), name)
+def validate_execution(item, name, strict):
+    execution = item.get("execution")
+    status = item["status"]
+    finding_refs = item["finding_refs"]
+    if "execution" not in item:
+        require(not strict or status in ("INCOMPLETE", "NOT_REQUIRED"), f"missing execution record: {item[name]}")
+        require(not finding_refs, "finding references require an execution record")
+        return
+    keys(execution, ("reference", "tool", "tool_version", "outcome", "exit_code", "artifacts"), "execution")
+    require(all(nonempty(execution[key]) for key in ("reference", "tool", "tool_version")), "invalid execution identity")
+    outcomes = {"PASS": ("passed", "findings") if name == "reviewer" else ("passed",),
+                "FAIL": ("failed", "findings"), "INCOMPLETE": ("error",), "NOT_REQUIRED": ()}
+    require(execution["outcome"] in outcomes[status], "execution outcome disagrees with status")
+    require((execution["outcome"] == "findings") == bool(finding_refs), "findings outcome requires finding references")
+    exit_code = execution["exit_code"]
+    require(exit_code is None or (type(exit_code) is int and (execution["outcome"] != "passed" or exit_code == 0)), "invalid execution exit code")
+
+    def validate_artifact(artifact):
+        keys(artifact, ("reference", "sha256"), "artifact")
+        require(nonempty(artifact["reference"]) and is_digest(artifact["sha256"]), "invalid artifact reference or SHA-256")
+
+    artifacts = by_key(execution["artifacts"], "reference", validate_artifact)
+    require(not strict or artifacts, f"missing artifact hash: {item[name]}")
+
+
+def is_digest(value):
+    return isinstance(value, str) and SHA256.fullmatch(value) is not None
+
+
+def validate_evidence(item, name, plan):
+    review_fields = ("role", "coverage") if name == "reviewer" else ()
+    keys(item, (name, "snapshot_id", "status", "evidence", "finding_refs", *review_fields), name, ("execution",))
     require(nonempty(item[name]) and nonempty(item["evidence"]), f"missing {name} evidence")
-    require(item["snapshot_id"] == snapshot_id, f"stale evidence: {name} {item[name]}")
+    require(item["snapshot_id"] == plan["snapshot_id"], f"stale evidence: {name} {item[name]}")
     require(item["status"] in STATUSES, f"invalid status: {item[name]}")
-    if optional:
+    require(all(map(is_digest, strings(item["finding_refs"], "finding_refs"))), "invalid finding reference")
+    validate_execution(item, name, plan["strict"])
+    if review_fields:
         require(item["role"] in ("primary", "independent"), "invalid reviewer role")
+        coverage = by_key(item["coverage"], "path", validate_coverage)
+        require(set(coverage) <= set(plan["paths"]), "reviewer coverage includes paths outside the comparison")
+        for path, entry in coverage.items():
+            require(all(path in plan["independent_boundaries"].get(boundary, []) for boundary in entry["boundaries"]),
+                    f"coverage boundary does not apply to path: {path}")
 
 
 def validate_coverage(item):
-    keys(item, ("path", "status", "evidence"), "coverage")
+    keys(item, ("path", "status", "evidence", "boundaries"), "coverage")
     require(relative_path(item["path"]) and nonempty(item["evidence"]), "invalid coverage path or evidence")
     require(item["status"] in ("reviewed", "omitted"), "invalid coverage status")
+    strings(item["boundaries"], "coverage boundaries")
 
 
 def inspect_report(report, plan):
-    keys(report, ("version", "plan_id", "snapshot_id", "verdict", "checks", "reviews", "coverage", "findings"), "report")
-    require(type(report["version"]) is int and report["version"] == 1, "unsupported report version")
+    keys(report, ("version", "plan_id", "snapshot_id", "verdict", "checks", "reviews", "findings"), "report")
+    require(type(report["version"]) is int and report["version"] == 2, "unsupported report version (expected 2)")
     require(report["snapshot_id"] == plan["snapshot_id"], "snapshot changed")
     require(report["plan_id"] == plan["plan_id"], "review policy or routing changed")
     require(report["verdict"] in STATUSES[:3], "invalid verdict")
-    sid = plan["snapshot_id"]
-    checks = by_key(report["checks"], "id", lambda item: validate_evidence(item, "id", sid))
-    reviews = by_key(report["reviews"], "reviewer", lambda item: validate_evidence(item, "reviewer", sid))
+    checks = by_key(report["checks"], "id", lambda item: validate_evidence(item, "id", plan))
+    reviews = by_key(report["reviews"], "reviewer", lambda item: validate_evidence(item, "reviewer", plan))
     require(len({name.strip().casefold() for name in reviews}) == len(reviews), "reviewer identities must be distinct")
-    coverage = by_key(report["coverage"], "path", validate_coverage)
     findings = by_key(report["findings"], "fingerprint", validate_finding)
-    require(set(coverage) <= set(plan["paths"]), "coverage includes paths outside the comparison")
-    return checks, reviews, coverage, findings
+    require(all("category" in finding for finding in findings.values()), "report findings require a category")
+    for item in (*checks.values(), *reviews.values()):
+        require(set(item["finding_refs"]) <= findings.keys(), "execution references a missing finding")
+    executions = [item["execution"]["reference"] for item in (*checks.values(), *reviews.values()) if "execution" in item]
+    require(len(executions) == len(set(executions)), "execution references must be distinct")
+    return checks, reviews, findings
 
 
-def read_registry(path):
+def authenticate_runs(args, plan, report, report_sha256, registry_sha256):
+    if not plan["strict"]:
+        return {"mode": "consistency-only", "execution_evidence": "unauthenticated"}
+    require(args.attestation and args.attestation_sha256, "strict mode requires --attestation and --attestation-sha256")
+    attestation, digest = read_document(args.attestation, args.attestation_sha256)
+    keys(attestation, ("version", "plan_id", "report_sha256", "registry_sha256", "issuer", "verified_runs"), "attestation")
+    require(type(attestation["version"]) is int and attestation["version"] == 1, "unsupported attestation version")
+    require(attestation["plan_id"] == plan["plan_id"] and attestation["report_sha256"] == report_sha256, "attestation does not bind this plan and report")
+    require(attestation["registry_sha256"] == registry_sha256, "attestation does not bind this finding registry")
+    require(nonempty(attestation["issuer"]), "missing attestation issuer")
+    verified = strings(attestation["verified_runs"], "verified runs")
+    declared = [item["execution"]["reference"] for item in (*report["checks"], *report["reviews"]) if item.get("execution")]
+    require(set(verified) == set(declared), "attestation must cover each execution reference")
+    return {"mode": "strict", "execution_evidence": "externally-attested", "issuer": attestation["issuer"], "attestation_sha256": digest}
+
+
+def read_registry(path, trusted_sha):
     if path is None:
-        return {}
-    registry = read_json(path)
+        return {}, None
+    registry, digest = read_document(path, trusted_sha)
     keys(registry, ("version", "findings"), "registry")
     require(type(registry["version"]) is int and registry["version"] == 1, "unsupported registry version")
-    return by_key(registry["findings"], "fingerprint", validate_finding)
+    return by_key(registry["findings"], "fingerprint", validate_finding), digest
 
 
 def readiness(plan, report, registry):
-    checks, reviews, coverage, findings = inspect_report(report, plan)
+    checks, reviews, findings = inspect_report(report, plan)
     blockers, gaps = [], []
     if not plan["paths"]:
         gaps.append("the comparison has no changed paths")
@@ -276,12 +345,22 @@ def readiness(plan, report, registry):
             blockers.append(f"required check failed: {check_id}")
         elif status != "PASS":
             gaps.append(f"required check missing a pass: {check_id}")
-    roles = {review["role"] for review in reviews.values() if review["status"] == "PASS"}
+    optional_failures = [{"id": check["id"], "status": check["status"], "evidence": check["evidence"],
+                          "finding_refs": check["finding_refs"]} for check in checks.values()
+                         if check["id"] not in plan["required_checks"] and check["status"] in ("FAIL", "INCOMPLETE")]
+    completed = [review for review in reviews.values() if review["status"] == "PASS"]
+    roles = {review["role"] for review in completed}
     blockers.extend(f"review failed: {review['reviewer']}" for review in reviews.values() if review["status"] == "FAIL")
     for role in ("primary", "independent") if plan["require_independent"] else ("primary",):
         if role not in roles:
             gaps.append(f"missing completed {role} review")
-    gaps.extend(f"unreviewed path: {path}" for path in plan["paths"] if coverage.get(path, {}).get("status") != "reviewed")
+    primary = {entry["path"] for review in completed if review["role"] == "primary"
+               for entry in review["coverage"] if entry["status"] == "reviewed"}
+    independent = {(boundary, entry["path"]) for review in completed if review["role"] == "independent"
+                   for entry in review["coverage"] if entry["status"] == "reviewed" for boundary in entry["boundaries"]}
+    gaps.extend(f"unreviewed primary path: {path}" for path in plan["paths"] if path not in primary)
+    gaps.extend(f"missing independent coverage: {boundary} {path}" for boundary, paths in sorted(plan["independent_boundaries"].items())
+                for path in paths if (boundary, path) not in independent)
     for identifier, issue in findings.items():
         if not (blocking(issue) or open_blocker(registry.get(identifier))):
             continue
@@ -294,7 +373,7 @@ def readiness(plan, report, registry):
             gaps.append(f"open registry finding omitted: {issue['title']}")
     verdict = "FAIL" if blockers else "INCOMPLETE" if gaps else "PASS"
     require(report["verdict"] == verdict, f"reported verdict {report['verdict']} disagrees with {verdict}: {'; '.join(blockers + gaps)}")
-    return {"verdict": verdict, "snapshot_id": plan["snapshot_id"], "blockers": blockers, "gaps": gaps}
+    return {"verdict": verdict, "snapshot_id": plan["snapshot_id"], "blockers": blockers, "gaps": gaps, "optional_check_failures": optional_failures}
 
 
 def main():
@@ -307,12 +386,17 @@ def main():
         command.add_argument("--base")
         command.add_argument("--candidate", default="HEAD")
         command.add_argument("--profile")
+        command.add_argument("--strict", action="store_true")
+        command.add_argument("--policy-sha256")
         command.add_argument("--min-risk", choices=RISKS, default="low")
         command.add_argument("--surface", choices=SURFACES, action="append", default=[])
         command.add_argument("--architecture", action="store_true")
         if name != "plan":
             command.add_argument("report")
             command.add_argument("--registry")
+            command.add_argument("--registry-sha256")
+            command.add_argument("--attestation")
+            command.add_argument("--attestation-sha256")
     mark = commands.add_parser("fingerprint")
     for field in ("rule", "path", "symbol"):
         mark.add_argument(field)
@@ -327,8 +411,13 @@ def main():
             result = plan
         else:
             require(not plan["require_registry"] or args.registry, "a trusted finding registry is required")
-            report, registry = read_json(args.report), read_registry(args.registry)
+            require(not (args.strict and args.registry) or args.registry_sha256, "strict registry requires --registry-sha256")
+            require(not args.registry_sha256 or args.registry, "--registry-sha256 requires --registry")
+            require(args.strict or not (args.attestation or args.attestation_sha256), "attestation flags require strict mode")
+            report, report_sha256 = read_document(args.report)
+            registry, registry_sha256 = read_registry(args.registry, args.registry_sha256)
             result = readiness(plan, report, registry)
+            result["verification"] = authenticate_runs(args, plan, report, report_sha256, registry_sha256)
             if args.command == "registry":
                 for finding in report["findings"]:
                     identifier = finding["fingerprint"]

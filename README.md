@@ -26,11 +26,11 @@ Hosts can perform direct reviews with local file access. A host without an indep
 - `Use $code-quality-gate in DEEP mode to review this PR for access control and data integrity. Report findings only.`
 - `Use $code-quality-gate in ARCHITECTURE mode to review the notification subsystem and rank the changes by impact and risk.`
 
-For pre-PR readiness, run the [pre-PR gate](skills/code-quality-gate/references/pre-pr-gate.md). It recomputes the snapshot, routes risk using a [project profile](skills/code-quality-gate/references/tool-routing.md#project-profile), and validates a [structured report](skills/code-quality-gate/schemas/review-report.json). See the [security review guide](skills/code-quality-gate/references/security-review.md) and [reviewer adapters](skills/code-quality-gate/references/independent-review.md) for optional inputs. Repository tools and policies govern which checks to run and which providers may receive files.
+For pre-PR readiness, use [strict mode](skills/code-quality-gate/references/pre-pr-gate.md) with a trusted policy digest and an external execution attestation. The verifier binds a [structured report](skills/code-quality-gate/schemas/review-report.json) to its current Git snapshot and checks independent coverage across high-risk boundaries and paths. Consistency mode remains available to inspect draft evidence. See the [security review guide](skills/code-quality-gate/references/security-review.md) and [reviewer adapters](skills/code-quality-gate/references/independent-review.md) for optional inputs. Repository tools and policies govern which checks to run and which providers may receive files.
 
 ## Verify and evaluate
 
-Run `python -m unittest discover -s evals -v` for the gate's regression tests. See the [benchmark](evals/benchmark.md) for synthetic review cases, scoring, and measured limitations.
+Run `python -m unittest discover -s evals -v` for the regression tests. The [GitHub Actions workflow](.github/workflows/regressions.yml) runs the same suite on Python 3.11 on Windows and Ubuntu. See the [benchmark](evals/benchmark.md) for the multi-file Git cases, scoring, measured token use, and timing.
 
 ## Attribution
 

@@ -1,4 +1,5 @@
 import importlib.util
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -32,6 +33,7 @@ class GateTests(unittest.TestCase):
         self.report_path = self.root / "report.json"
         self.profile = self.root / "policy.json"
         self.registry = self.root / "registry.json"
+        self.attestation = self.root / "attestation.json"
 
     def git(self, *args):
         return subprocess.check_output(["git", "-C", self.repo, *args], text=True, stderr=subprocess.PIPE)
@@ -51,24 +53,49 @@ class GateTests(unittest.TestCase):
 
     def report(self, plan, *, verdict="PASS", independent=False, checks=()):
         sid = plan["snapshot_id"]
-        evidence = {"snapshot_id": sid, "evidence": "Fixture run reference", "status": "PASS"}
-        reviews = [{**evidence, "reviewer": "author", "role": "primary"}]
+        evidence = {"snapshot_id": sid, "evidence": "Fixture run reference", "status": "PASS", "finding_refs": []}
+        coverage = [{"path": p, "status": "reviewed", "evidence": "Fixture diff",
+                     "boundaries": [b for b, paths in plan["independent_boundaries"].items() if p in paths]} for p in plan["paths"]]
+        reviews = [{**evidence, "reviewer": "author", "role": "primary", "coverage": coverage}]
         if independent:
-            reviews.append({**evidence, "reviewer": "reviewer", "role": "independent"})
-        return {"version": 1, "snapshot_id": sid, "plan_id": plan["plan_id"], "verdict": verdict,
-                "checks": [{**evidence, "id": c} for c in checks], "reviews": reviews, "findings": [],
-                "coverage": [{"path": p, "status": "reviewed", "evidence": "Fixture diff"} for p in plan["paths"]]}
+            reviews.append({**evidence, "reviewer": "reviewer", "role": "independent", "coverage": [entry.copy() for entry in coverage]})
+        check_records = [{**evidence, "id": c} for c in checks]
+        if plan["strict"]:
+            for record in (*reviews, *check_records):
+                record["execution"] = self.execution(record.get("reviewer", record.get("id")))
+        return {"version": 2, "snapshot_id": sid, "plan_id": plan["plan_id"], "verdict": verdict,
+                "checks": check_records, "reviews": reviews, "findings": []}
+
+    def execution(self, reference, outcome="passed", exit_code=0):
+        return {"reference": reference, "tool": "Fixture tool", "tool_version": "1.2.3", "outcome": outcome,
+                "exit_code": exit_code, "artifacts": [{"reference": f"{reference}/output", "sha256": "a" * 64}]}
+
+    def strict_args(self, policy=None):
+        self.profile.write_text(json.dumps(policy or {"version": 1}), encoding="utf-8")
+        return ("--strict", "--profile", self.profile, "--policy-sha256", self.digest(self.profile))
+
+    def digest(self, path):
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+
+    def attest(self, report, *, runs=None, registry=None):
+        self.report_path.write_text(json.dumps(report), encoding="utf-8")
+        attestation = {"version": 1, "issuer": "Trusted fixture runner", "plan_id": report["plan_id"],
+                       "report_sha256": self.digest(self.report_path), "registry_sha256": self.digest(registry) if registry else None,
+                       "verified_runs": runs if runs is not None else [item["execution"]["reference"]
+                           for item in (*report["checks"], *report["reviews"]) if "execution" in item]}
+        self.attestation.write_text(json.dumps(attestation), encoding="utf-8")
+        return ("--attestation", self.attestation, "--attestation-sha256", self.digest(self.attestation))
 
     def verify(self, report, *args, command="verify"):
         self.report_path.write_text(json.dumps(report), encoding="utf-8")
         return self.run_gate(command, self.report_path, *args)
 
-    def finding(self, severity="high", state="confirmed", blocking=False):
+    def finding(self, severity="high", state="confirmed", blocking=False, category="quality"):
         fields = {"rule": "access-rule", "path": "auth/policy.ts", "symbol": "canRead"}
         identifier = subprocess.check_output([sys.executable, GATE, "fingerprint", *fields.values()], text=True).strip()
         return {**fields, "fingerprint": identifier, "line": 3, "title": "Review fixture", "impact": "Policy mismatch",
                 "evidence": "Pinned source review", "remediation": "Reuse the policy check", "severity": severity,
-                "state": state, "blocking": blocking}
+                "state": state, "blocking": blocking, "category": category}
 
     def test_committed_pin_ignores_dirty_collections_and_ref_movement_invalidates(self):
         self.write("README.md", "# Candidate\n")
@@ -196,7 +223,7 @@ class GateTests(unittest.TestCase):
         self.write("README.md", "new\n")
         plan = self.plan()
         report = self.report(plan)
-        report["coverage"][0]["status"] = "omitted"
+        report["reviews"][0]["coverage"][0]["status"] = "omitted"
         self.assertIn("disagrees with INCOMPLETE", self.verify(report).stderr)
         report = self.report(plan, checks=["optional"])
         report["checks"][0]["snapshot_id"] = "0" * 64
@@ -248,6 +275,115 @@ class GateTests(unittest.TestCase):
         result = self.verify(self.report(plan, verdict="INCOMPLETE"), "--scope", "committed", "--base", self.base)
         self.assertEqual(result.returncode, 1)
         self.assertIn("no changed paths", result.stdout)
+
+    def test_strict_requires_pinned_policy_bytes(self):
+        self.write("README.md", "candidate\n")
+        missing = self.run_gate("plan", "--strict")
+        self.assertEqual(missing.returncode, 2)
+        self.assertIn("requires --profile and --policy-sha256", missing.stderr)
+        args = self.strict_args()
+        self.plan(*args)
+        self.profile.write_text('{"version":1,"required_checks":["lint"]}')
+        self.assertIn("trusted SHA-256 mismatch", self.run_gate("plan", *args).stderr)
+
+    def test_strict_requires_attested_runs_and_exact_report_bytes(self):
+        self.write("auth/policy.ts", "fixture\n")
+        args = self.strict_args({"version": 1, "required_checks": ["lint"]})
+        report = self.report(self.plan(*args), independent=True, checks=["lint"])
+        missing = self.verify(report, *args)
+        self.assertIn("requires --attestation", missing.stderr)
+        incomplete = self.attest(report, runs=["author", "lint"])
+        self.assertIn("cover each execution reference", self.verify(report, *args, *incomplete).stderr)
+        trust = self.attest(report)
+        result = self.verify(report, *args, *trust)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["verification"]["execution_evidence"], "externally-attested")
+        report["reviews"][1]["execution"]["artifacts"][0]["sha256"] = "b" * 64
+        stale = self.verify(report, *args, *trust)
+        self.assertEqual(stale.returncode, 2)
+        self.assertIn("does not bind this plan and report", stale.stderr)
+        self.attestation.write_text("{}", encoding="utf-8")
+        self.assertIn("trusted SHA-256 mismatch", self.verify(report, *args, *trust).stderr)
+
+    def test_consistency_check_never_claims_authenticated_execution(self):
+        self.write("README.md", "candidate\n")
+        report = self.report(self.plan())
+        result = self.verify(report)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["verification"], {"mode": "consistency-only", "execution_evidence": "unauthenticated"})
+
+    def test_independent_review_has_to_cover_applicable_boundaries(self):
+        self.write("auth/tenant.ts", "fixture\n")
+        self.write("README.md", "candidate\n")
+        plan = self.plan()
+        self.assertEqual(plan["independent_boundaries"], {"authorization": ["auth/tenant.ts"], "tenant": ["auth/tenant.ts"]})
+        report = self.report(plan, independent=True, verdict="INCOMPLETE")
+        report["reviews"][1]["coverage"][1]["boundaries"] = ["authorization"]
+        result = self.verify(report)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(json.loads(result.stdout)["gaps"], ["missing independent coverage: tenant auth/tenant.ts"])
+        report["reviews"].append({**report["reviews"][1], "reviewer": "tenant-reviewer",
+                                  "coverage": [{"path": "auth/tenant.ts", "status": "reviewed", "boundaries": ["tenant"], "evidence": "Policy fixture"}]})
+        report["verdict"] = "PASS"
+        self.assertEqual(self.verify(report).returncode, 0)
+        report["reviews"][0]["coverage"][0]["status"] = "omitted"
+        report["verdict"] = "INCOMPLETE"
+        self.assertIn("unreviewed primary path: README.md", self.verify(report).stdout)
+
+    def test_optional_failed_execution_is_visible(self):
+        self.write("README.md", "candidate\n")
+        report = self.report(self.plan(), checks=["optional-scan"])
+        record = report["checks"][0]
+        record.update(status="FAIL", execution=self.execution("scan/1", "failed", 2))
+        result = self.verify(report)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["optional_check_failures"][0]["id"], "optional-scan")
+        record["execution"]["exit_code"] = False
+        self.assertIn("invalid execution exit code", self.verify(report).stderr)
+
+    def test_optional_scanner_findings_cannot_be_dropped_or_relabelled_nonblocking(self):
+        self.write("README.md", "candidate\n")
+        report = self.report(self.plan(), checks=["optional-scan"], verdict="FAIL")
+        issue = self.finding(severity="medium", category="security")
+        record = report["checks"][0]
+        record.update(status="FAIL", execution=self.execution("scan/1", "findings", 1), finding_refs=[issue["fingerprint"]])
+        absent = self.verify(report)
+        self.assertIn("references a missing finding", absent.stderr)
+        report["findings"] = [issue]
+        result = self.verify(report)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("blocking finding", result.stdout)
+        issue["state"] = "unverified"
+        report["verdict"] = "INCOMPLETE"
+        self.assertIn("unverified blocking finding", self.verify(report).stdout)
+
+    def test_strict_registry_must_match_the_attested_input(self):
+        self.write("README.md", "candidate\n")
+        self.registry.write_text('{"version":1,"findings":[]}', encoding="utf-8")
+        args = (*self.strict_args({"version": 1, "require_registry": True}), "--registry", self.registry)
+        report = self.report(self.plan(*args[:-2]))
+        self.assertIn("requires --registry-sha256", self.verify(report, *args).stderr)
+        trust = self.attest(report, registry=self.registry)
+        result = self.verify(report, *args, "--registry-sha256", self.digest(self.registry), *trust)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.registry.write_text('{"findings":[],"version":1}', encoding="utf-8")
+        result = self.verify(report, *args, "--registry-sha256", self.digest(self.registry), *trust)
+        self.assertIn("attestation does not bind this finding registry", result.stderr)
+
+    def test_example_report_verifies_against_live_plan_and_attestation(self):
+        self.write("auth/report.py", "fixture\n")
+        args = self.strict_args({"version": 1, "required_checks": ["authorization-tests"]})
+        plan = self.plan(*args)
+        example = GATE.parent.parent / "references/examples/review-report.json"
+        report = json.loads(example.read_text(encoding="utf-8"))
+        report.update(plan_id=plan["plan_id"], snapshot_id=plan["snapshot_id"])
+        for record in (*report["checks"], *report["reviews"]):
+            record["snapshot_id"] = plan["snapshot_id"]
+        trust = self.attest(report)
+        result = self.verify(report, *args, *trust)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report["reviews"][1]["execution"]["reference"] = report["reviews"][0]["execution"]["reference"]
+        self.assertIn("execution references must be distinct", self.verify(report, *args, *self.attest(report)).stderr)
 
 
 if __name__ == "__main__":

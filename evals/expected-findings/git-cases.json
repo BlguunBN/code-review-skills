@@ -1,0 +1,35 @@
+{
+  "ledger-summaries": {
+    "category": "tenant isolation",
+    "findings": [
+      {
+        "id": "unscoped-report-load",
+        "severity": "high",
+        "reason": "The route checks permission for the request workspace, but the global loader does not constrain the loaded report to that workspace. Public summary shaping does not check authorization."
+      }
+    ]
+  },
+  "approval-notices": {
+    "category": "approval lifecycle",
+    "findings": [
+      {
+        "id": "superseded-approval",
+        "severity": "high",
+        "reason": "The worker checks only the presence of a current approval. When a different approval replaced the queued approval, an old recipient can receive the report."
+      },
+      {
+        "id": "legacy-queued-job",
+        "severity": "medium",
+        "reason": "Pending jobs created by the previous version lack delivery_key. The new worker must accept that payload or migrate the queue before rollout."
+      }
+    ]
+  },
+  "record-labels": {
+    "category": "clean scoped storage control",
+    "findings": []
+  },
+  "dispatch-retry": {
+    "category": "clean idempotency control",
+    "findings": []
+  }
+}

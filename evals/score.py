@@ -31,6 +31,7 @@ def score(key, report):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("report", type=Path)
+    parser.add_argument("--key", type=Path, default=ROOT / "expected-findings/cases.json")
     arguments = parser.parse_args()
-    key = json.loads((ROOT / "expected-findings/cases.json").read_text(encoding="utf-8"))
+    key = json.loads(arguments.key.read_text(encoding="utf-8"))
     print(json.dumps(score(key, json.loads(arguments.report.read_text(encoding="utf-8-sig"))), indent=2))
