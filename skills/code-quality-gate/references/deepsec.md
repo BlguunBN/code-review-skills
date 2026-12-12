@@ -1,6 +1,6 @@
 # Deepsec source review
 
-Use Deepsec for defensive review of source code. Apply the [review protocol](review-protocol.md) to its findings and coverage.
+Use Deepsec for defensive review of source code. Limit the run to source inspection and remediation findings. Select an approved workflow with no active probing, exploit reproduction, or automated edits. Apply the [review protocol](review-protocol.md) to its findings and coverage.
 
 1. Use the project's approved Deepsec installation and provider. Check the installed version's help or bundled docs for supported flags. Use a trusted config and an isolated execution environment with only the approved source snapshot and credentials required for the provider. Keep production credentials and real user data out of the review. An unavailable installation or unapproved provider blocks the Deepsec run. Continue with direct source review and report the gap. Installing Deepsec, initializing a project, and changing provider or upload settings are separate tasks.
 2. Use the installed CLI, such as `pnpm exec deepsec` from the configured `.deepsec` directory. Select the smallest authorized scope.

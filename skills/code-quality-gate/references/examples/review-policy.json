@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "required_checks": ["lint", "typecheck", "tests"],
+  "high_risk_paths": ["supabase/functions/**", "src/reports/private/**"],
+  "surfaces": {
+    "tenant": ["src/schools/access/**"],
+    "authorization": ["src/server/access/**"],
+    "database": ["supabase/config.toml"],
+    "private-data": ["src/reports/private/**"]
+  },
+  "surface_checks": {
+    "database": ["database-policy-tests"],
+    "authorization": ["authorization-tests"],
+    "tenant": ["authorization-tests"],
+    "api": ["api-contract-tests"],
+    "private-data": ["data-handling-tests"],
+    "secrets": ["secret-scan"],
+    "supply-chain": ["dependency-scan"],
+    "ci": ["workflow-analysis"]
+  },
+  "require_registry": true
+}

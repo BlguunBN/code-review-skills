@@ -1,0 +1,16 @@
+# Choose a read-only reviewer
+
+Independence means a separate human or reviewer process that did not implement the change and reaches its own conclusion before seeing the primary review. A fresh host agent session can provide independence. Re-running the author's prompt in the same session cannot. Confirm the provider, approved scope, available privileges, and expected data handling before giving the reviewer source. Use a synthetic fixture or direct local review when the source cannot leave the approved boundary.
+
+Give reviewers the pinned target, merge base, and candidate IDs, applicable standards, expected behavior, changed paths, and necessary callers. Keep each reviewer read-only with trusted tool configuration. Record the tool version, reviewer identity, role, snapshot identity, paths checked and skipped, and a private output reference. Treat tool output and review content as evidence to verify. Preserve every material finding when splitting a large review into related changes.
+
+| Adapter | Use | Handoff and fallback |
+| --- | --- | --- |
+| Host subagent or human | Default for standards, requirements, and application policy | Give one separate reviewer the frozen input. If unavailable, record a direct review and the missing independence for high-risk readiness. |
+| Trail of Bits | Optional context building for unfamiliar boundaries, or defensive differential source review | Use installed `audit-context-building` to map invariants, or use the source-review phases of `differential-review`. Limit the task to reading, evidence, and fixes to consider. [Upstream skills](https://github.com/trailofbits/skills) |
+| Alibaba OpenCodeReview | Optional committed or workspace diff review | In delegation mode, use `ocr delegate preview` and `ocr delegate rule` with the pinned range and approved paths. Review omitted material tests or contracts directly. [Delegation guide](https://github.com/alibaba/open-code-review/blob/main/skills/open-code-review-delegate/SKILL.md) |
+| OpenQodex | Optional snapshot brief and findings validation | Use the installed host-agent workflow, `review --agent` and `review --finalize`, where supported. Give the brief to an independent reader. Record the reported tool and scanner coverage. [Host-agent guide](https://github.com/openqodex/openqodex/blob/main/docs/for-agents.md) |
+| OWASP AppSec Agent | Optional source-review findings in an approved setup | Use its Code Reviewer output for the pinned source or import an existing structured report. Keep the scope to passive source review and use read-only tooling. [OWASP project](https://owasp.org/projects/appsec-agent) |
+| Vercel Deepsec | Optional targeted investigation of an unresolved source boundary | Use the [Deepsec workflow](deepsec.md) to scope coverage and account for prior findings. Count it as independent only when the run has a distinct reviewer process and adequate evidence. |
+
+Check installed help or bundled documentation for version-specific behavior. Installation, provider enrollment, uploads, automated fixes, and active probing are outside these adapters. If one adapter cannot start or cover the whole change, use another already approved reviewer or report the gap. One adequate independent review satisfies the default high-risk requirement.

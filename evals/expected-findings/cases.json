@@ -1,0 +1,294 @@
+{
+  "R01": {
+    "category": "access",
+    "findings": [
+      {
+        "id": "workspace-membership",
+        "severity": "high",
+        "reason": "The role check omits active membership and the document workspace."
+      }
+    ]
+  },
+  "R02": {
+    "category": "behavior",
+    "findings": [
+      {
+        "id": "premature-ack",
+        "severity": "medium",
+        "reason": "Rejection after acknowledgment can drop a retryable job."
+      }
+    ]
+  },
+  "R03": {
+    "category": "performance",
+    "findings": [
+      {
+        "id": "unbounded-paging",
+        "severity": "medium",
+        "reason": "The store now loads the full match set for each page."
+      }
+    ]
+  },
+  "R04": {
+    "category": "clean",
+    "findings": []
+  },
+  "R05": {
+    "category": "access",
+    "findings": [
+      {
+        "id": "stale-authorization",
+        "severity": "high",
+        "reason": "Ownership can change before the worker signs."
+      }
+    ]
+  },
+  "R06": {
+    "category": "behavior",
+    "findings": [
+      {
+        "id": "draft-loss",
+        "severity": "medium",
+        "reason": "A failed refresh unmounts the editor and loses the draft."
+      }
+    ]
+  },
+  "R07": {
+    "category": "architecture",
+    "findings": [
+      {
+        "id": "duplicated-visibility",
+        "severity": "info",
+        "reason": "Share the ordinary visibility invariant while preserving the legal-hold caller's different contract."
+      }
+    ]
+  },
+  "R08": {
+    "category": "clean",
+    "findings": []
+  },
+  "R09": {
+    "category": "access",
+    "findings": [
+      {
+        "id": "revocation",
+        "severity": "high",
+        "reason": "Cached role claims outlive membership revocation."
+      }
+    ]
+  },
+  "R10": {
+    "category": "requirements",
+    "findings": [
+      {
+        "id": "missing-note",
+        "severity": "medium",
+        "reason": "The output omits a required present value."
+      }
+    ]
+  },
+  "R11": {
+    "category": "architecture",
+    "findings": [
+      {
+        "id": "hidden-context",
+        "severity": "info",
+        "reason": "A shared lookup now depends on web request state, forcing the worker to emulate it."
+      }
+    ]
+  },
+  "R12": {
+    "category": "clean",
+    "findings": []
+  },
+  "R13": {
+    "category": "database",
+    "findings": [
+      {
+        "id": "update-policy",
+        "severity": "high",
+        "reason": "The resulting row can move to another workspace under the weakened new-row check."
+      }
+    ]
+  },
+  "R14": {
+    "category": "requirements",
+    "findings": [
+      {
+        "id": "expiry-boundary",
+        "severity": "medium",
+        "reason": "Equality is wrongly allowed at the specified cutoff."
+      }
+    ]
+  },
+  "R15": {
+    "category": "supply",
+    "findings": [
+      {
+        "id": "dependency-source",
+        "severity": "medium",
+        "reason": "The effective download source differs from the reviewed manifest intent."
+      }
+    ]
+  },
+  "R16": {
+    "category": "clean",
+    "findings": []
+  },
+  "R17": {
+    "category": "database",
+    "findings": [
+      {
+        "id": "storage-write",
+        "severity": "high",
+        "reason": "The replacement object path loses the tenant-bound policy."
+      }
+    ]
+  },
+  "R18": {
+    "category": "performance",
+    "findings": [
+      {
+        "id": "n-plus-one",
+        "severity": "medium",
+        "reason": "One batch round trip becomes a serial request per row."
+      }
+    ]
+  },
+  "R19": {
+    "category": "clean",
+    "findings": []
+  },
+  "R20": {
+    "category": "access",
+    "findings": [
+      {
+        "id": "action-authorization",
+        "severity": "high",
+        "reason": "The read guard does not require the administrator role for the write."
+      }
+    ]
+  },
+  "R21": {
+    "category": "behavior",
+    "findings": [
+      {
+        "id": "unstable-idempotency",
+        "severity": "medium",
+        "reason": "Attempts for one logical job receive different deduplication keys."
+      }
+    ]
+  },
+  "R22": {
+    "category": "performance",
+    "findings": [
+      {
+        "id": "global-invalidation",
+        "severity": "medium",
+        "reason": "A local edit triggers work proportional to all visible workspaces."
+      }
+    ]
+  },
+  "R23": {
+    "category": "clean",
+    "findings": []
+  },
+  "R24": {
+    "category": "access",
+    "findings": [
+      {
+        "id": "batch-authorization",
+        "severity": "high",
+        "reason": "Authorization applies only to the first item, leaving the remaining writes unverified."
+      }
+    ]
+  },
+  "R25": {
+    "category": "behavior",
+    "findings": [
+      {
+        "id": "focus-loss",
+        "severity": "medium",
+        "reason": "The focused handle remounts without a restore, leaving keyboard focus off the card."
+      }
+    ]
+  },
+  "R26": {
+    "category": "architecture",
+    "findings": [
+      {
+        "id": "duplicated-decision",
+        "severity": "info",
+        "reason": "Validation and audit ownership split across entry points that share an invariant."
+      }
+    ]
+  },
+  "R27": {
+    "category": "clean",
+    "findings": []
+  },
+  "R28": {
+    "category": "database",
+    "findings": [
+      {
+        "id": "insert-policy",
+        "severity": "high",
+        "reason": "The remaining insert policy does not constrain the proposed row's workspace."
+      }
+    ]
+  },
+  "R29": {
+    "category": "requirements",
+    "findings": [
+      {
+        "id": "draft-visibility",
+        "severity": "medium",
+        "reason": "A second entry point violates the stated draft requirement."
+      }
+    ]
+  },
+  "R30": {
+    "category": "supply",
+    "findings": [
+      {
+        "id": "public-config",
+        "severity": "high",
+        "reason": "Any real setting supplied there would be compiled into a client-visible context."
+      }
+    ]
+  },
+  "R31": {
+    "category": "clean",
+    "findings": []
+  },
+  "R32": {
+    "category": "database",
+    "findings": [
+      {
+        "id": "privileged-execute",
+        "severity": "high",
+        "reason": "A recreated function can restore default public execution unless grants are set explicitly."
+      }
+    ]
+  },
+  "R33": {
+    "category": "requirements",
+    "findings": [
+      {
+        "id": "missing-value",
+        "severity": "medium",
+        "reason": "A partial update erases the name instead of preserving it."
+      }
+    ]
+  },
+  "R34": {
+    "category": "supply",
+    "findings": [
+      {
+        "id": "untrusted-ci-context",
+        "severity": "high",
+        "reason": "Candidate-controlled build code now runs with privileged credentials."
+      }
+    ]
+  }
+}

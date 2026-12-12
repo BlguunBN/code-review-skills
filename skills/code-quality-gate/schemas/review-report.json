@@ -1,0 +1,71 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Code quality gate review report v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "snapshot_id", "plan_id", "verdict", "checks", "reviews", "coverage", "findings"],
+  "properties": {
+    "version": {"const": 1},
+    "snapshot_id": {"$ref": "#/$defs/hash"},
+    "plan_id": {"$ref": "#/$defs/hash"},
+    "verdict": {"enum": ["PASS", "FAIL", "INCOMPLETE"]},
+    "checks": {"type": "array", "items": {"$ref": "#/$defs/check"}},
+    "reviews": {"type": "array", "items": {"$ref": "#/$defs/review"}},
+    "coverage": {"type": "array", "items": {"$ref": "#/$defs/coverage"}},
+    "findings": {"type": "array", "items": {"$ref": "#/$defs/finding"}}
+  },
+  "$defs": {
+    "text": {"type": "string", "pattern": "\\S"},
+    "hash": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "status": {"enum": ["PASS", "FAIL", "INCOMPLETE", "NOT_REQUIRED"]},
+    "check": {
+      "type": "object", "additionalProperties": false,
+      "required": ["id", "snapshot_id", "status", "evidence"],
+      "properties": {
+        "id": {"$ref": "#/$defs/text"},
+        "snapshot_id": {"$ref": "#/$defs/hash"},
+        "status": {"$ref": "#/$defs/status"},
+        "evidence": {"$ref": "#/$defs/text"}
+      }
+    },
+    "review": {
+      "type": "object", "additionalProperties": false,
+      "required": ["reviewer", "role", "snapshot_id", "status", "evidence"],
+      "properties": {
+        "reviewer": {"$ref": "#/$defs/text"},
+        "role": {"enum": ["primary", "independent"]},
+        "snapshot_id": {"$ref": "#/$defs/hash"},
+        "status": {"$ref": "#/$defs/status"},
+        "evidence": {"$ref": "#/$defs/text"}
+      }
+    },
+    "coverage": {
+      "type": "object", "additionalProperties": false,
+      "required": ["path", "status", "evidence"],
+      "properties": {
+        "path": {"$ref": "#/$defs/text"},
+        "status": {"enum": ["reviewed", "omitted"]},
+        "evidence": {"$ref": "#/$defs/text"}
+      }
+    },
+    "finding": {
+      "type": "object", "additionalProperties": false,
+      "required": ["fingerprint", "rule", "path", "symbol", "line", "title", "impact", "evidence", "remediation", "severity", "state", "blocking"],
+      "properties": {
+        "fingerprint": {"$ref": "#/$defs/hash"},
+        "rule": {"$ref": "#/$defs/text"},
+        "path": {"$ref": "#/$defs/text"},
+        "symbol": {"$ref": "#/$defs/text"},
+        "line": {"type": "integer", "minimum": 1},
+        "title": {"$ref": "#/$defs/text"},
+        "impact": {"$ref": "#/$defs/text"},
+        "evidence": {"$ref": "#/$defs/text"},
+        "remediation": {"$ref": "#/$defs/text"},
+        "severity": {"enum": ["critical", "high", "medium", "low", "info"]},
+        "state": {"enum": ["confirmed", "refuted", "unverified", "resolved"]},
+        "blocking": {"type": "boolean"},
+        "cwe": {"type": "string", "pattern": "^CWE-[1-9][0-9]*$"}
+      }
+    }
+  }
+}

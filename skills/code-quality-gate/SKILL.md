@@ -20,10 +20,11 @@ Match review effort to the affected behavior and risk. Default to STANDARD and e
 - Check a potential finding against the changed code, affected behavior, and baseline before reporting it. Distinguish regressions from pre-existing failures and debt.
 - For cleanup, look for redundant comments, wrappers, unnecessary defensive branches, and unsafe casts on changed lines. Preserve behavior, tests, validation, access checks, and meaningful error handling.
 - Run the repository's configured checks before model review. Use Oxlint where configured. Lint migrations and new tooling require a separate request.
+- Classify changed surfaces using [risk classification and tool routing](references/tool-routing.md). For PR readiness, capture a plan and verify the evidence with the [pre-PR gate](references/pre-pr-gate.md). A missing required check or stale report blocks readiness.
 
 ## Independent review
 
-Give every reviewer the same base and candidate, including each in-scope staged, unstaged, or new path. Use [code-review](../code-review/SKILL.md) for committed comparisons when delegation is authorized. For working-tree reviews, use a read-only reviewer that accepts a frozen patch or snapshot and can inspect necessary context. If no reviewer can cover that snapshot, review directly and report the gap. Cap automated review-and-fix cycles at two when fixes are authorized.
+Give every reviewer the same pinned base and candidate. High-risk PR readiness requires one completed primary review and a separate independent review. Use [code-review](../code-review/SKILL.md) for committed comparisons when delegation is authorized. For staged and working-tree reviews, give a read-only reviewer the frozen candidate and supporting context. Use the [reviewer adapters](references/independent-review.md) if a configured tool fits the scope. If independence is unavailable, review directly and record **INCOMPLETE** unless a confirmed blocker already makes the verdict **FAIL**. Cap automated review-and-fix cycles at two when fixes are authorized.
 
 ## Defensive security review
 

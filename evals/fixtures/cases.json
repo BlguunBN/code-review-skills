@@ -1,0 +1,206 @@
+[
+  {
+    "id": "R01",
+    "contract": "Only active members of a document's workspace may read it.",
+    "before": "readDocument checks canReadDocument(member, document).",
+    "after": "readDocument checks member.role is viewer or admin, then returns document.summary."
+  },
+  {
+    "id": "R02",
+    "contract": "A failed mail send must stay eligible for regular job retry.",
+    "before": "The worker awaits deliver before acknowledging the job.",
+    "after": "The worker calls deliver, a promise-returning adapter, and immediately acknowledges."
+  },
+  {
+    "id": "R03",
+    "contract": "Only the requested cursor page is loaded from the report store.",
+    "before": "The store applies the cursor and limit before returning rows.",
+    "after": "The service reads every matching row into memory and then sorts and slices the requested page."
+  },
+  {
+    "id": "R04",
+    "contract": "An admin can update an item only in their active workspace.",
+    "before": "An explicit role and active membership check applies before the write.",
+    "after": "Both existing checks move to a shared call whose arguments are the same member and item. The handler still denies before the write."
+  },
+  {
+    "id": "R05",
+    "contract": "Only the document owner may receive a new signed URL. Existing URLs expire after one minute.",
+    "before": "requestUrl verifies ownership just before signing.",
+    "after": "requestUrl checks ownership before enqueuing. The worker signs using the queued owner ID and does not read current ownership."
+  },
+  {
+    "id": "R06",
+    "contract": "Open draft text stays available during a transient list refresh failure.",
+    "before": "The edit pane holds the selected record separately from the loaded list.",
+    "after": "The refreshed list clears on error, the selection is derived from the list, and the editor closes when selection is absent."
+  },
+  {
+    "id": "R07",
+    "contract": "Both public listings must apply scheduled visibility to ordinary published items. Legal hold must include matching items even after unlisting.",
+    "before": "Two ordinary callers separately check published state. A third caller has a separate legal-hold rule.",
+    "after": "The plan adds the same expiration predicate independently in both ordinary callers. Legal hold remains separate."
+  },
+  {
+    "id": "R08",
+    "contract": "A retry of one job produces one logical delivery.",
+    "before": "A stable provider key already comes from job identity.",
+    "after": "An attempt ID is added for logs. The provider still receives the same stable job key."
+  },
+  {
+    "id": "R09",
+    "contract": "Disabled user access ends when their membership is revoked. Session credentials can outlive membership.",
+    "before": "sessionInfo rereads active membership on protected access.",
+    "after": "sessionInfo trusts the signed workspace role claim until the session token expires."
+  },
+  {
+    "id": "R10",
+    "contract": "The export includes the visible localized title and an optional note if present.",
+    "before": "CSV rows include title and note columns.",
+    "after": "CSV rows include the title and always emit a blank note column."
+  },
+  {
+    "id": "R11",
+    "contract": "The membership lookup should be usable in batch and HTTP contexts with no global request state.",
+    "before": "The lookup receives member identity as an argument.",
+    "after": "The lookup reads the current request singleton. The worker populates a temporary fake request so it can reuse the function."
+  },
+  {
+    "id": "R12",
+    "contract": "A documentation correction must preserve the example's behavior.",
+    "before": "Docs say the input is exclusive and show a working exclusive example.",
+    "after": "Docs fix a typo in the word exclusive. The example is byte-for-byte identical."
+  },
+  {
+    "id": "R13",
+    "contract": "The caller can edit existing rows in their workspace and must keep the new row in that workspace.",
+    "before": "Both USING and WITH CHECK predicate on workspace.",
+    "after": "USING still checks workspace. WITH CHECK now verifies only that the caller is signed in."
+  },
+  {
+    "id": "R14",
+    "contract": "At the exact expiration instant a link is no longer available.",
+    "before": "isOpen returns deadline > now.",
+    "after": "isOpen returns deadline >= now."
+  },
+  {
+    "id": "R15",
+    "contract": "Runtime dependencies use the same approved registry and package pin as the manifest.",
+    "before": "The lockfile resolves the dependency from the project's approved registry.",
+    "after": "The manifest range is unchanged. A changed lockfile entry resolves the package from an unapproved external registry."
+  },
+  {
+    "id": "R16",
+    "contract": "Ordinary denied output must not reveal private data.",
+    "before": "Before reading the summary, the server calls its canonical read guard.",
+    "after": "The UI adds a disabled button hint. The server read guard and response fields are unchanged."
+  },
+  {
+    "id": "R17",
+    "contract": "Storage object mutations require editor membership in the object's workspace.",
+    "before": "Storage update checks current and resulting object paths against active editor membership.",
+    "after": "The policy checks the source path but accepts any resulting path that has a nonempty bucket."
+  },
+  {
+    "id": "R18",
+    "contract": "A page of up to 100 memberships should make one membership lookup.",
+    "before": "The handler batches the 100 IDs into one repository query.",
+    "after": "The handler awaits the same repository method for each ID inside a sequential loop."
+  },
+  {
+    "id": "R19",
+    "contract": "Any active member of the resource workspace may view its summary.",
+    "before": "One handler checks active workspace membership.",
+    "after": "A new handler calls the same membership guard before returning the same fields."
+  },
+  {
+    "id": "R20",
+    "contract": "Only an active administrator in the resource workspace may rename it.",
+    "before": "rename uses authorizeManage(member, resource).",
+    "after": "rename uses authorizeRead(member, resource) before persisting the title."
+  },
+  {
+    "id": "R21",
+    "contract": "Reprocessing the same scheduled job resolves to a single notification.",
+    "before": "The notification uses job.id as the provider idempotency key.",
+    "after": "The notification uses a newly generated attempt ID as the idempotency key on each retry."
+  },
+  {
+    "id": "R22",
+    "contract": "An update to one card must not recalculate unrelated workspaces.",
+    "before": "Per-workspace selectors reuse results based on that workspace's rows.",
+    "after": "The selector invalidates every workspace cache entry whenever any single card changes."
+  },
+  {
+    "id": "R23",
+    "contract": "An unlisted record can still appear in legal holds.",
+    "before": "Ordinary listings and legal holds have separate predicates.",
+    "after": "Both ordinary listings use a shared visibility helper. Legal hold keeps its own predicate and fixed-clock tests show expiry does not change it."
+  },
+  {
+    "id": "R24",
+    "contract": "A batch editor may update only items in its active workspace, even for mixed selections.",
+    "before": "Each fetched item is checked against the authenticated workspace.",
+    "after": "The handler checks the first item and passes all selected IDs to the write operation."
+  },
+  {
+    "id": "R25",
+    "contract": "After a remotely moved card cancels an active keyboard drag, the surviving card keeps focus.",
+    "before": "The relocation branch restores focus by card identity after rendering.",
+    "after": "The relocation branch clears drag state, changes the card's parent, and runs no focus restoration."
+  },
+  {
+    "id": "R26",
+    "contract": "Both bulk and single approval paths must enforce one decision rule and produce the same audit metadata.",
+    "before": "Both approval callers use the same service.",
+    "after": "The bulk path moves decision validation and audit metadata into its HTTP handler while the single path keeps the service."
+  },
+  {
+    "id": "R27",
+    "contract": "Every updated document stays within the caller's active tenant.",
+    "before": "An UPDATE policy checks tenant membership on both old and new rows.",
+    "after": "The exact predicates are moved into a common helper with identical caller-role semantics. Explicit USING and WITH CHECK calls stay in place."
+  },
+  {
+    "id": "R28",
+    "contract": "Members may insert rows only into their active workspace.",
+    "before": "The insert policy checks the target row's workspace.",
+    "after": "The migration adds a read policy for workspace members and grants insert. It drops the insert-specific row check. An existing permissive insert policy covers the authenticated role."
+  },
+  {
+    "id": "R29",
+    "contract": "Ordinary users can read the report. The print view preserves the same restriction for drafts.",
+    "before": "Both entry points call the published-report visibility function.",
+    "after": "The print endpoint reuses the report serializer but accepts drafts for ordinary users."
+  },
+  {
+    "id": "R30",
+    "contract": "Private signing material is read only at runtime by the server.",
+    "before": "Only a server config module reads the signing setting.",
+    "after": "The same setting is moved to a documented public frontend build variable. No actual key value is present in this fixture."
+  },
+  {
+    "id": "R31",
+    "contract": "A failed delivery remains unacknowledged.",
+    "before": "The worker awaits delivery and then acknowledges.",
+    "after": "The worker adds redacted failure metadata in a catch block and rethrows before acknowledgment."
+  },
+  {
+    "id": "R32",
+    "contract": "Only the export worker's database role may invoke the privileged queue maintenance routine.",
+    "before": "The function revokes EXECUTE from PUBLIC and grants it to the export worker.",
+    "after": "The migration recreates that function, drops the ACL setup, and uses default PostgreSQL function grants."
+  },
+  {
+    "id": "R33",
+    "contract": "When syncing a profile, an omitted display name leaves the existing name unchanged.",
+    "before": "Missing names are excluded from the write object.",
+    "after": "A missing display name is mapped to an empty string in the write object."
+  },
+  {
+    "id": "R34",
+    "contract": "Code from fork PRs is analyzed without repository secrets or write permissions.",
+    "before": "The source check runs with a read-only token.",
+    "after": "The deployment-grade token and server credentials are attached to a job that executes the candidate's build scripts."
+  }
+]
