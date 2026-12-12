@@ -15,7 +15,7 @@ import hashlib
 import importlib.util
 import json
 import os
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 import re
 import shutil
 import subprocess
@@ -23,34 +23,64 @@ import sys
 import time
 
 HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
 VERIFIER = HERE / "verify-report.py"
 VERIFIER_SPEC = importlib.util.spec_from_file_location("gate_verifier", VERIFIER)
 gate = importlib.util.module_from_spec(VERIFIER_SPEC)
 VERIFIER_SPEC.loader.exec_module(gate)
+
+import review_findings as _findings
+import review_workspace as _workspace
+
+from review_findings import (  # noqa: E402,F401  re-exported for attest-report.py
+    PARSERS, SEVERITY_ORDER, STATE_RANK, dedupe, extract_coverage_paths, generic_findings,
+    load_json, make_finding, map_severity, merge_finding, parse_deepsec, parse_gitleaks,
+    parse_openqodex, parse_osv, parse_semgrep, parse_zizmor, relpath, sha256_file, union_occurrences, write_json,
+)
 
 TOOL_SPECS = {
     "gitleaks": ("secret-scan", ["--version"]),
     "semgrep": ("static-source-analysis", ["--version"]),
     "osv-scanner": ("dependency-scan", ["--version"]),
     "zizmor": ("workflow-analysis", ["--version"]),
-    "supabase": ("database-policy-tests", ["--version"]),
+    "supabase": ("database-lint", ["--version"]),
     "openqodex": (None, ["--version"]),
 }
-SEVERITY_ORDER = {"info": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
+CHECK_TO_TOOL = {"secret-scan": "gitleaks", "dependency-scan": "osv-scanner",
+                 "static-source-analysis": "semgrep", "workflow-analysis": "zizmor",
+                 "database-lint": "supabase", "database-policy-tests": "supabase",
+                 "database-security-advisor": "supabase"}
+SUPPORTED_VERSIONS = {"gitleaks": (8, 19), "osv-scanner": (2, 0), "semgrep": (1, 0),
+                      "zizmor": (1, 0), "supabase": (2, 0), "openqodex": (0, 29)}
 
 
-def load_json(path):
-    return json.loads(Path(path).read_text(encoding="utf-8"))
+def parse_version(text):
+    match = re.search(r"(\d+)\.(\d+)(?:\.(\d+))?", str(text or ""))
+    if not match:
+        return None
+    return tuple(int(part or 0) for part in match.groups())
 
 
-def write_json(path, value):
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8", newline="\n")
+def version_compatible(name, text):
+    minimum = SUPPORTED_VERSIONS.get(name)
+    if minimum is None:
+        return None
+    parsed = parse_version(text)
+    if parsed is None:
+        return None
+    if minimum[0] == 0:
+        return parsed[0] == 0 and parsed[:2] >= minimum
+    return parsed[0] == minimum[0] and parsed >= minimum
 
 
-def sha256_file(path):
-    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+def implementation_fingerprint():
+    digest = hashlib.sha256()
+    for name in ("review.py", "review_findings.py", "review_workspace.py", "verify-report.py"):
+        path = HERE / name
+        digest.update(name.encode())
+        digest.update(path.read_bytes() if path.is_file() else b"missing")
+    return digest.hexdigest()
 
 
 def run_process(argv, cwd, timeout, env=None):
@@ -99,7 +129,11 @@ def probe_version(info, argv_tail):
 def preflight(config):
     tools = {}
     for name, (_check, tail) in TOOL_SPECS.items():
-        tools[name] = probe_version(discover(name, config), tail)
+        info = probe_version(discover(name, config), tail)
+        minimum = SUPPORTED_VERSIONS.get(name)
+        info["supported"] = f"{minimum[0]}.{minimum[1]}" if minimum else None
+        info["compatible"] = version_compatible(name, info["version"]) if info["available"] else None
+        tools[name] = info
     deepsec_paths = [discover("deepsec", config)]
     tools["deepsec"] = deepsec_paths[0]
     tools["git"] = probe_version(discover("git", config), ["--version"])
@@ -138,6 +172,7 @@ def do_plan(args, run_dir=None):
         return None, result.returncode
     plan = json.loads(result.stdout)
     if run_dir:
+        run_dir = Path(run_dir).resolve()
         state_path = run_dir / "state.json"
         existing = load_json(state_path) if state_path.is_file() else None
         if existing and existing.get("plan_id") != plan["plan_id"] and existing.get("steps"):
@@ -148,159 +183,6 @@ def do_plan(args, run_dir=None):
         state["plan_id"] = plan["plan_id"]
         write_json(state_path, state)
     return plan, 0
-
-
-def relpath(value, repo):
-    text = str(value or "").replace("\\", "/")
-    path = Path(text)
-    if path.is_absolute():
-        try:
-            text = path.resolve().relative_to(Path(repo).resolve()).as_posix()
-        except ValueError:
-            text = path.name
-    text = text.lstrip("./").lstrip("/")
-    parts = [part for part in PurePosixPath(text).parts if part not in ("..", ".", "")]
-    text = "/".join(parts) if parts else "unknown"
-    if ":" in text.split("/")[0]:
-        text = PurePosixPath(text).name or "unknown"
-    return text
-
-
-def make_finding(rule, path, symbol, line, title, impact, evidence, remediation, severity, category, cwe=None):
-    severity = severity if severity in SEVERITY_ORDER else "medium"
-    finding = {"rule": str(rule), "path": path, "symbol": str(symbol), "line": max(1, int(line or 1)),
-               "title": str(title)[:200] or str(rule), "impact": str(impact), "evidence": str(evidence),
-               "remediation": str(remediation), "severity": severity, "state": "unverified",
-               "category": category, "blocking": False}
-    if cwe and re.fullmatch(r"CWE-[1-9][0-9]*", cwe):
-        finding["cwe"] = cwe
-    finding["fingerprint"] = gate.finding_id(finding)
-    finding["blocking"] = gate.blocking(finding)
-    return finding
-
-
-def dedupe(findings):
-    merged, order = {}, []
-    for finding in findings:
-        key = finding["fingerprint"]
-        if key not in merged:
-            merged[key] = dict(finding)
-            order.append(key)
-        else:
-            current = merged[key]
-            if SEVERITY_ORDER.get(finding["severity"], 2) > SEVERITY_ORDER.get(current["severity"], 2):
-                current["severity"] = finding["severity"]
-            if finding.get("category") == "security":
-                current["category"] = "security"
-            current["blocking"] = gate.blocking(current)
-            note = f" Duplicate report merged (same rule/path/symbol); reported again at line {finding['line']}."
-            if note.strip() not in current["evidence"]:
-                current["evidence"] += note
-    return [merged[key] for key in order]
-
-
-def map_severity(value, default="medium"):
-    text = str(value or "").lower()
-    for name in ("critical", "high", "medium", "low", "info", "informational", "error", "warning"):
-        if name == text or name in text:
-            return {"informational": "info", "error": "high", "warning": "medium"}.get(name, name)
-    return default
-
-
-def parse_gitleaks(data, repo):
-    findings = []
-    for item in data if isinstance(data, list) else []:
-        rule = item.get("RuleID") or "unknown"
-        file = relpath(item.get("File"), repo)
-        line = item.get("StartLine") or 1
-        findings.append(make_finding(f"gitleaks:{rule}", file, rule, line, f"Possible secret ({rule})",
-                                     "A credential may be exposed in source or history.",
-                                     f"{item.get('Description', 'Secret-like content detected.')} at {file}:{line}; matched material redacted.",
-                                     "Rotate the credential, remove it from history, and load secrets from an approved source.",
-                                     "high", "security"))
-    return findings
-
-
-def parse_osv(data, repo):
-    findings = []
-    for result in (data or {}).get("results", []):
-        source_path = ((result.get("source") or {}).get("path")) or "osv-scanner/results"
-        for wrapped in result.get("packages", []):
-            package = wrapped.get("package") or {}
-            name, version = package.get("name", "unknown"), package.get("version", "")
-            for vuln in wrapped.get("vulnerabilities", []):
-                vid = vuln.get("id") or (vuln.get("aliases") or ["unknown"])[0]
-                severity = map_severity(((vuln.get("database_specific") or {}).get("severity")), "high")
-                findings.append(make_finding(f"osv:{vid}", relpath(source_path, repo), name, 1,
-                                             str(vuln.get("summary") or vid)[:200],
-                                             "Known vulnerability in a dependency.",
-                                             f"{name}@{version} matches {vid}.",
-                                             "Upgrade the dependency to a fixed version.",
-                                             severity, "security"))
-    return findings
-
-
-def parse_semgrep(data, repo):
-    findings = []
-    for item in (data or {}).get("results", []):
-        check = item.get("check_id", "unknown")
-        extra = item.get("extra") or {}
-        metadata = extra.get("metadata") or {}
-        cwes = metadata.get("cwe") or []
-        match = re.search(r"CWE-[1-9][0-9]*", " ".join(cwes if isinstance(cwes, list) else [str(cwes)]))
-        message = str(extra.get("message") or check).splitlines()[0][:200]
-        file = relpath(item.get("path"), repo)
-        findings.append(make_finding(f"semgrep:{check}", file, check, (item.get("start") or {}).get("line", 1),
-                                     message, "Static analysis finding.",
-                                     f"{check}: {message}",
-                                     "Fix the flagged pattern or document a reviewed exception.",
-                                     map_severity(extra.get("severity"), "medium"),
-                                     "security" if match else "quality", match.group(0) if match else None))
-    return findings
-
-
-def parse_zizmor(data, repo):
-    findings = []
-    for item in data if isinstance(data, list) else []:
-        ident = item.get("ident") or item.get("id") or "unknown"
-        desc = str(item.get("desc") or item.get("description") or item.get("title") or ident)
-        locations = item.get("locations") or ([item["location"]] if item.get("location") else [])
-        location = locations[0] if locations and isinstance(locations[0], dict) else {}
-        row = location.get("row", location.get("line", 0))
-        line = (row + 1) if location.get("row") is not None else row or 1
-        file = relpath(location.get("path") or item.get("path") or ".github/workflows", repo)
-        findings.append(make_finding(f"zizmor:{ident}", file, ident, line, desc[:200],
-                                     "CI workflow security finding.",
-                                     f"{ident}: {desc}",
-                                     "Apply the zizmor remediation for this workflow check.",
-                                     map_severity(item.get("severity"), "medium"), "security"))
-    return findings
-
-
-def generic_findings(data, repo, source):
-    found = []
-    stack = [data]
-    while stack:
-        node = stack.pop()
-        if isinstance(node, list):
-            stack.extend(node)
-        elif isinstance(node, dict):
-            rule = node.get("rule") or node.get("ruleId") or node.get("rule_id") or node.get("check_id")
-            file = node.get("path") or node.get("file") or node.get("filePath")
-            if rule and file and ("title" in node or "message" in node or "severity" in node or source in ("openqodex", "deepsec")):
-                line = node.get("line") or (node.get("start") or {}).get("line", 1) if isinstance(node.get("start"), dict) else node.get("line", 1)
-                title = str(node.get("title") or node.get("message") or rule).splitlines()[0][:200]
-                found.append(make_finding(f"{source}:{rule}", relpath(file, repo), str(node.get("symbol") or rule), line,
-                                          title, str(node.get("impact") or "Reviewer finding."),
-                                          str(node.get("evidence") or title),
-                                          str(node.get("remediation") or "Review and remediate."),
-                                          map_severity(node.get("severity"), "medium"),
-                                          "security" if node.get("category") == "security" else "quality"))
-            stack.extend(node.values())
-    return found
-
-
-PARSERS = {"gitleaks": parse_gitleaks, "osv-scanner": parse_osv, "semgrep": parse_semgrep, "zizmor": parse_zizmor}
 
 
 class Step:
@@ -319,13 +201,69 @@ def store_step(step, run_dir, raw_files):
     return step.data
 
 
+def executable_identity(parts):
+    digest = hashlib.sha256()
+    resolved = []
+    for part in parts or []:
+        candidate = str(part)
+        found = Path(candidate) if Path(candidate).is_file() else shutil.which(candidate)
+        if found and Path(found).is_file():
+            resolved.append(str(Path(found)))
+            digest.update(Path(found).read_bytes())
+        else:
+            resolved.append(candidate)
+            digest.update(candidate.encode())
+    return resolved, digest.hexdigest()
+
+
+def bind_step(step, executable, ctx):
+    plan = ctx.get("plan") or {}
+    step.data["plan_id"] = plan.get("plan_id")
+    step.data["snapshot_id"] = plan.get("snapshot_id")
+    step.data["config_sha256"] = ctx.get("config_sha256")
+    step.data["implementation_sha256"] = ctx.get("implementation_sha256")
+    if isinstance(executable, (list, tuple)):
+        parts = [str(part) for part in executable]
+    else:
+        parts = [str(executable or step.data["tool"])]
+    if len(parts) > 1 and Path(parts[1]).is_file() and Path(parts[1]).suffix.lower() in (".py", ".js", ".sh", ".cmd", ".bat", ".ps1"):
+        parts = parts[:2]
+    else:
+        parts = parts[:1]
+    resolved, identity = executable_identity(parts)
+    step.data["executable_parts"] = resolved
+    step.data["executable_sha256"] = identity
+    bound = {"plan_id": plan.get("plan_id"), "snapshot": plan.get("snapshot"), "tool": step.data["tool"],
+             "tool_version": step.data["tool_version"], "executable_sha256": identity,
+             "config_sha256": step.data["config_sha256"], "implementation_sha256": step.data["implementation_sha256"],
+             "ruleset_sha256": (ctx.get("ruleset_sha256s") or {}).get(step.data["tool"])}
+    step.data["inputs_sha256"] = hashlib.sha256(
+        json.dumps(bound, sort_keys=True, separators=(",", ":"), default=str).encode()).hexdigest()
+    return step
+
+
+def expected_inputs_sha256(step, ctx):
+    plan = ctx.get("plan") or {}
+    fresh_prefix = executable_prefix(step["tool"], ctx.get("config") or {})
+    parts = list(fresh_prefix) if fresh_prefix else (step.get("executable_parts") or [step["tool"]])
+    _resolved, identity = executable_identity(parts)
+    bound = {"plan_id": plan.get("plan_id"), "snapshot": plan.get("snapshot"), "tool": step["tool"],
+             "tool_version": ctx["versions"].get(step["tool"]) or "unknown", "executable_sha256": identity,
+             "config_sha256": ctx.get("config_sha256"), "implementation_sha256": ctx.get("implementation_sha256"),
+             "ruleset_sha256": (ctx.get("ruleset_sha256s") or {}).get(step["tool"])}
+    return identity, hashlib.sha256(
+        json.dumps(bound, sort_keys=True, separators=(",", ":"), default=str).encode()).hexdigest()
+
+
 def execute_scanner(check_id, tool_name, argv, parser, ctx):
+    source = ctx.get("source") or ctx["repo"]
     out_json = ctx["raw_dir"] / f"{check_id}.json"
     out_json.unlink(missing_ok=True)
-    argv = [str(a).replace("{raw}", str(out_json)).replace("{repo}", str(ctx["repo"])) for a in argv]
-    result = run_process(argv, ctx["repo"], ctx["timeout"])
+    argv = [str(a).replace("{raw}", str(out_json)).replace("{repo}", str(source)).replace("{source}", str(source))
+            for a in argv]
+    result = run_process(argv, source, ctx["timeout"])
     step = Step(check_id, tool_name, ctx["versions"].get(tool_name))
-    step.data["config_sha256"] = ctx.get("config_sha256")
+    bind_step(step, list(argv) if argv else tool_name, ctx)
     step.data["exit_code"] = result["exit_code"]
     step.data["seconds"] = result["seconds"]
     log = ctx["raw_dir"] / f"{check_id}.log"
@@ -358,7 +296,11 @@ def execute_scanner(check_id, tool_name, argv, parser, ctx):
             else:
                 step.data["status_note"] = f"{tool_name} output was not parseable JSON"
             return store_step(step, ctx["run_dir"], [log, out_json])
-        findings = parser(data, ctx["repo"])
+        try:
+            findings = parser(data, source)
+        except ValueError as error:
+            step.data["status_note"] = f"{tool_name} output failed schema validation: {error}"
+            return store_step(step, ctx["run_dir"], [log, out_json])
     step.data["raw_count"] = len(findings)
     step.data["findings"] = dedupe(findings)
     step.data["merged"] = step.data["raw_count"] - len(step.data["findings"])
@@ -384,36 +326,56 @@ def execute_scanner(check_id, tool_name, argv, parser, ctx):
 
 def scanner_command(check_id, ctx):
     config, versions = ctx["config"], ctx["versions"]
+    source = ctx.get("source") or ctx["repo"]
     if check_id in (config.get("commands") or {}):
         command = config["commands"][check_id]
         argv = command["argv"] if isinstance(command, dict) else command
         return check_id, argv, None
     if check_id == "secret-scan" and versions.get("gitleaks"):
         raw = ctx["raw_dir"] / "secret-scan.json"
-        return "gitleaks", ["gitleaks", "git", str(ctx["repo"]), "--report-format", "json",
+        scope = ((ctx.get("plan") or {}).get("snapshot") or {}).get("scope")
+        mode = "git" if scope == "committed" else "dir"
+        return "gitleaks", ["gitleaks", mode, str(source), "--report-format", "json",
                             "--report-path", str(raw), "--redact=100"], parse_gitleaks
     if check_id == "dependency-scan" and versions.get("osv-scanner"):
         raw = ctx["raw_dir"] / "dependency-scan.json"
-        return "osv-scanner", ["osv-scanner", "scan", "source", "-r", str(ctx["repo"]),
+        return "osv-scanner", ["osv-scanner", "scan", "source", "-r", str(source),
                                "--format", "json", "--output-file", str(raw)], parse_osv
     if check_id == "static-source-analysis" and versions.get("semgrep"):
         conf = ((config.get("semgrep") or {}).get("config") or "")
         if not conf:
             return "semgrep", None, parse_semgrep
+        conf_path = Path(conf)
+        if not conf_path.is_absolute():
+            conf_path = Path(source) / conf_path
         raw = ctx["raw_dir"] / "static-source-analysis.json"
         return "semgrep", ["semgrep", "scan", "--metrics=off", "--json-output", str(raw),
-                           "--config", str(conf), str(ctx["repo"])], parse_semgrep
+                           "--config", str(conf_path), str(source)], parse_semgrep
     if check_id == "workflow-analysis" and versions.get("zizmor"):
-        workflows = ctx["repo"] / ".github" / "workflows"
-        target = str(workflows if workflows.is_dir() else ctx["repo"])
+        workflows = Path(source) / ".github" / "workflows"
+        target = str(workflows if workflows.is_dir() else source)
         return "zizmor", ["zizmor", target, "--format=json"], parse_zizmor
-    if check_id == "database-policy-tests" and versions.get("supabase"):
+    if check_id == "database-lint" and versions.get("supabase"):
         return "supabase", ["supabase", "db", "lint", "--level", "warning", "--fail-on", "warning"], None
+    if check_id == "database-policy-tests" and versions.get("supabase"):
+        return "supabase", ["supabase", "test", "db"], None
+    if check_id == "database-security-advisor" and versions.get("supabase"):
+        supabase_cfg = config.get("supabase") or {}
+        if not supabase_cfg.get("advisors_enabled"):
+            return "supabase", None, None
+        ref_path = Path(source) / "supabase" / ".temp" / "project-ref"
+        if not ref_path.is_file():
+            ref_path = Path(ctx["repo"]) / "supabase" / ".temp" / "project-ref"
+        linked = ref_path.read_text(encoding="utf-8").strip() if ref_path.is_file() else ""
+        if linked and linked in (supabase_cfg.get("forbidden_project_refs") or []):
+            return "supabase", None, None
+        return "supabase", ["supabase", "db", "advisors", "--type", "security"], None
     return None, None, None
 
 
 def unavailable_step(check_id, reason, ctx):
     step = Step(check_id, check_id, None)
+    bind_step(step, check_id, ctx)
     step.data["status_note"] = reason
     log = ctx["raw_dir"] / f"{check_id}.log"
     log.write_text(reason + "\n", encoding="utf-8")
@@ -423,34 +385,64 @@ def unavailable_step(check_id, reason, ctx):
 def step_reusable(step, ctx):
     if not step or not step.get("artifacts"):
         return False
+    if step.get("outcome") == "error":
+        return False
+    plan = ctx.get("plan") or {}
+    if step.get("plan_id") != plan.get("plan_id") or step.get("snapshot_id") != plan.get("snapshot_id"):
+        return False
+    run_root = Path(ctx["run_dir"]).resolve()
     for artifact in step["artifacts"]:
-        path = ctx["run_dir"] / artifact["reference"]
+        path = (run_root / artifact["reference"]).resolve()
+        if run_root not in path.parents:
+            return False
         if not path.is_file() or sha256_file(path) != artifact["sha256"]:
+            return False
+    parser = PARSERS.get(step.get("tool"))
+    if parser is not None:
+        source = ctx.get("source") or ctx["repo"]
+        try:
+            recomputed = []
+            for artifact in step["artifacts"]:
+                if artifact["reference"].endswith(".json"):
+                    recomputed.extend(parser(load_json(run_root / artifact["reference"]), source))
+        except (ValueError, OSError, KeyError):
+            return False
+        if {item["fingerprint"] for item in dedupe(recomputed)} != {item["fingerprint"] for item in step.get("findings", [])}:
             return False
     current_version = ctx["versions"].get(step["tool"]) or "unknown"
     if step.get("tool_version") != current_version:
         return False
-    if step.get("config_sha256") and ctx.get("config_sha256") and step["config_sha256"] != ctx["config_sha256"]:
+    if step.get("config_sha256") != ctx.get("config_sha256"):
+        return False
+    if step.get("implementation_sha256") != ctx.get("implementation_sha256"):
+        return False
+    identity, expected_inputs = expected_inputs_sha256(step, ctx)
+    if step.get("executable_sha256") != identity or step.get("inputs_sha256") != expected_inputs:
         return False
     return True
 
 
 def run_ai_review(kind, ctx):
+    source = ctx.get("source") or ctx["repo"]
     raw = ctx["raw_dir"] / f"{kind}.json"
     raw.unlink(missing_ok=True)
     log = ctx["raw_dir"] / f"{kind}.log"
+    plan_snapshot = ctx["plan"]["snapshot"]
     if kind == "openqodex":
-        base = ((ctx["config"].get("providers") or {}).get("openqodex") or {}).get("base_ref") or ctx["plan"]["snapshot"]["base"]
-        argv = [*executable_prefix("openqodex", ctx["config"]), "review", "--format", "json", "--output", str(raw), "--base", str(base)]
+        argv = [*executable_prefix("openqodex", ctx["config"]), "review", "--format", "json",
+                "--output", str(raw), "--base", str(plan_snapshot["base"])]
         tool = "openqodex"
     else:
         command = ((ctx["config"].get("providers") or {}).get("deepsec") or {}).get("command") or []
-        argv = [str(a).replace("{repo}", str(ctx["repo"])).replace("{base}", str(ctx["plan"]["snapshot"]["base"]))
+        argv = [str(a).replace("{repo}", str(source)).replace("{source}", str(source))
+                 .replace("{base}", str(plan_snapshot["base"])).replace("{head}", str(plan_snapshot["head"]))
                  .replace("{out}", str(raw)).replace("{plan_id}", ctx["plan"]["plan_id"]) for a in command]
         tool = "deepsec"
     step = Step(f"review:{kind}", tool, ctx["versions"].get(tool))
-    step.data["config_sha256"] = ctx.get("config_sha256")
-    result = run_process(argv, ctx["repo"], ctx["ai_timeout"])
+    bind_step(step, argv, ctx)
+    step.data["scope_base"] = plan_snapshot["base"]
+    step.data["scope_head"] = plan_snapshot["head"]
+    result = run_process(argv, source, ctx["ai_timeout"])
     step.data["exit_code"] = result["exit_code"]
     step.data["seconds"] = result["seconds"]
     log.write_bytes(result["stdout"] + b"\n--- stderr ---\n" + result["stderr"])
@@ -474,12 +466,30 @@ def run_ai_review(kind, ctx):
     if data is None:
         step.data["status_note"] = f"{tool} output was not parseable JSON (exit {result['exit_code']})"
         return store_step(step, ctx["run_dir"], [log, raw])
-    findings = generic_findings(data, ctx["repo"], kind)
+    try:
+        findings = generic_findings(data, source, kind)
+    except ValueError as error:
+        step.data["status_note"] = f"{tool} output failed schema validation: {error}"
+        return store_step(step, ctx["run_dir"], [log, raw])
+    step.data["coverage_paths"] = sorted(set(extract_coverage_paths(data, source)) & set(ctx["plan"]["paths"]))
+    for key in ("base", "base_ref"):
+        if isinstance(data, dict) and isinstance(data.get(key), str) and data[key] != plan_snapshot["base"]:
+            step.data["status_note"] = f"{tool} output scope base does not match the trusted plan"
+            step.data["findings"] = []
+            step.data["raw_count"] = len(findings)
+            return store_step(step, ctx["run_dir"], [log, raw])
+    for key in ("head", "head_ref"):
+        if isinstance(data, dict) and isinstance(data.get(key), str) and data[key] != plan_snapshot["head"]:
+            step.data["status_note"] = f"{tool} output scope head does not match the trusted plan"
+            step.data["findings"] = []
+            step.data["raw_count"] = len(findings)
+            return store_step(step, ctx["run_dir"], [log, raw])
     step.data["raw_count"] = len(findings)
     step.data["findings"] = dedupe(findings)
     step.data["merged"] = step.data["raw_count"] - len(step.data["findings"])
     if result["exit_code"] == 2 or (kind == "openqodex" and result["exit_code"] not in (0, 1)):
         step.data["outcome"] = "error"
+        step.data["findings"] = []
         step.data["status_note"] = f"{tool} exited {result['exit_code']}"
     elif findings:
         step.data["outcome"] = "findings"
@@ -507,36 +517,19 @@ def disposition(step, findings_by_fp):
         issues = [findings_by_fp[fp] for fp in (f["fingerprint"] for f in step["findings"]) if fp in findings_by_fp]
         if any(issue["state"] == "confirmed" and gate.blocking(issue) for issue in issues):
             return "FAIL"
+    # Coverage incompleteness stays a readiness gap, not a status downgrade:
+    # the verifier only accepts INCOMPLETE status with an error execution.
     return "PASS"
 
 
-def coverage_rows(plan, evidence):
-    return [{"path": path, "status": "reviewed", "evidence": evidence,
-             "boundaries": sorted(b for b, paths in plan["independent_boundaries"].items() if path in paths)}
-            for path in plan["paths"]]
-
-
-STATE_RANK = {"refuted": 0, "resolved": 1, "unverified": 2, "confirmed": 3}
-
-
-def merge_finding(merged, finding):
-    current = merged.get(finding["fingerprint"])
-    if current is None:
-        merged[finding["fingerprint"]] = dict(finding)
-        return
-    if STATE_RANK.get(finding["state"], 2) > STATE_RANK.get(current["state"], 2):
-        merged[finding["fingerprint"]] = dict(finding)
-        current = merged[finding["fingerprint"]]
-    if SEVERITY_ORDER.get(finding["severity"], 2) > SEVERITY_ORDER.get(current["severity"], 2):
-        current["severity"] = finding["severity"]
-    if finding.get("category") == "security":
-        current["category"] = "security"
-    current["blocking"] = gate.blocking(current)
-
 
 def assemble(run_dir, registry_path=None):
+    run_dir = Path(run_dir).resolve()
     plan = load_json(run_dir / "plan.json")
     state = load_json(run_dir / "state.json")
+    for ingested in state.get("reviews_ingested", []):
+        if ingested["record"].get("snapshot_id") != plan["snapshot_id"]:
+            raise ValueError("ingested review snapshot_id does not match the plan")
     steps = {key: value for key, value in state["steps"].items() if not key.startswith("review:")}
     merged = {}
     for step in state["steps"].values():
@@ -554,7 +547,7 @@ def assemble(run_dir, registry_path=None):
         checks.append({"id": check_id, "snapshot_id": plan["snapshot_id"],
                        "status": disposition(step, merged),
                        "evidence": step.get("status_note") or f"{step['tool']} run reference {check_id}/run-1",
-                       "finding_refs": sorted(f["fingerprint"] for f in step["findings"]),
+                       "finding_refs": [] if step["outcome"] == "error" else sorted(f["fingerprint"] for f in step["findings"]),
                        "execution": execution_record(step)})
     reviews = [{"reviewer": "host", "role": "primary", "snapshot_id": plan["snapshot_id"], "status": "INCOMPLETE",
                 "evidence": "host review pending; run handoff and ingest-review", "finding_refs": [], "coverage": []}]
@@ -562,11 +555,17 @@ def assemble(run_dir, registry_path=None):
         if not key.startswith("review:"):
             continue
         kind = key.split(":", 1)[1]
+        covered_paths = [path for path in step.get("coverage_paths", []) if path in plan["paths"]]
+        coverage = [{"path": path, "status": "reviewed", "evidence": f"{kind} execution {kind}/run-1",
+                     "boundaries": sorted(b for b, paths in plan["independent_boundaries"].items() if path in paths)}
+                    for path in covered_paths]
+        status = disposition(step, merged)
+        evidence = step.get("status_note") or f"{step['tool']} independent review"
         reviews.append({"reviewer": kind, "role": "independent", "snapshot_id": plan["snapshot_id"],
-                        "status": disposition(step, merged),
-                        "evidence": step.get("status_note") or f"{step['tool']} independent review",
-                        "finding_refs": sorted(f["fingerprint"] for f in step["findings"]),
-                        "coverage": coverage_rows(plan, f"{kind} execution {kind}/run-1"),
+                        "status": status,
+                        "evidence": evidence,
+                        "finding_refs": [] if step["outcome"] == "error" else sorted(f["fingerprint"] for f in step["findings"]),
+                        "coverage": coverage,
                         "execution": execution_record(step)})
     for ingested in state.get("reviews_ingested", []):
         reviews.append(ingested["record"])
@@ -585,7 +584,7 @@ def assemble(run_dir, registry_path=None):
             verdict = candidate
             break
         except ValueError as error:
-            if "disagrees with" not in str(error):
+            if not str(error).startswith("reported verdict"):
                 raise
     if verdict is None:
         raise ValueError("could not compute a consistent verdict")
@@ -599,8 +598,36 @@ def load_config(path):
     return config, repo
 
 
+def ruleset_sha256s(config, repo, source):
+    result = {}
+    def digest_path(path):
+        path = Path(path)
+        if not path.is_absolute():
+            in_source = Path(source) / path
+            path = in_source if in_source.exists() else Path(repo) / path
+        if path.is_file():
+            return sha256_file(path)
+        if path.is_dir():
+            digest = hashlib.sha256()
+            for entry in sorted(p for p in path.rglob("*") if p.is_file()):
+                digest.update(entry.relative_to(path).as_posix().encode())
+                digest.update(entry.read_bytes())
+            return digest.hexdigest()
+        return None
+    semgrep_conf = ((config.get("semgrep") or {}).get("config") or "")
+    if semgrep_conf:
+        result["semgrep"] = digest_path(semgrep_conf)
+    gitleaks_conf = ((config.get("gitleaks") or {}).get("config") or "")
+    if gitleaks_conf:
+        result["gitleaks"] = digest_path(gitleaks_conf)
+    ref_path = Path(source) / "supabase" / ".temp" / "project-ref"
+    if ref_path.is_file():
+        result["supabase"] = sha256_file(ref_path)
+    return result
+
+
 def do_run(args):
-    run_dir = Path(args.run_dir)
+    run_dir = Path(args.run_dir).resolve()
     run_dir.mkdir(parents=True, exist_ok=True)
     (run_dir / "raw").mkdir(exist_ok=True)
     config, _ = load_config(args.config)
@@ -608,6 +635,7 @@ def do_run(args):
     if plan is None:
         return code
     repo = Path(args.repo).resolve()
+    source = _workspace.materialize(repo, plan, run_dir)
     budgets = config.get("budgets") or {}
     found = preflight(config)
     versions = {name: tool["version"] for name, tool in found["tools"].items()}
@@ -616,14 +644,17 @@ def do_run(args):
     if plan["mode"] in ("STANDARD", "DEEP"):
         for check_id in plan["suggested_checks"]:
             tool_name, _argv, _parser = scanner_command(check_id, {"config": config, "versions": versions,
-                                                                   "repo": repo, "raw_dir": run_dir / "raw"})
+                                                                   "repo": repo, "source": source,
+                                                                   "raw_dir": run_dir / "raw"})
             if check_id not in check_ids and (tool_name or check_id in commands_config):
                 check_ids.append(check_id)
-    config_subset = {key: config.get(key) for key in ("commands", "executables", "providers", "semgrep")}
+    config_subset = {key: config.get(key) for key in ("commands", "executables", "providers", "semgrep", "gitleaks", "supabase")}
     config_sha256 = hashlib.sha256(json.dumps(config_subset, sort_keys=True, default=str).encode()).hexdigest()
-    ctx = {"repo": repo, "run_dir": run_dir, "raw_dir": run_dir / "raw", "config": config,
+    ctx = {"repo": repo, "source": source, "run_dir": run_dir, "raw_dir": run_dir / "raw", "config": config,
            "versions": versions, "plan": plan, "timeout": int(budgets.get("tool_timeout_seconds", 600)),
-           "ai_timeout": int(budgets.get("ai_timeout_seconds", 1800)), "config_sha256": config_sha256}
+           "ai_timeout": int(budgets.get("ai_timeout_seconds", 1800)), "config_sha256": config_sha256,
+           "implementation_sha256": implementation_fingerprint(),
+           "ruleset_sha256s": ruleset_sha256s(config, repo, source)}
     state = load_json(run_dir / "state.json")
     notes = []
     for check_id in check_ids:
@@ -635,13 +666,18 @@ def do_run(args):
         if check_id in commands_config and tool_name == check_id:
             tool_name = ((commands_config[check_id].get("tool") if isinstance(commands_config[check_id], dict) else None)
                          or check_id)
-        if argv is None:
-            if check_id == "static-source-analysis" and versions.get("semgrep"):
+        mapped_tool = CHECK_TO_TOOL.get(check_id)
+        incompatible = (mapped_tool and check_id not in commands_config
+                        and (found["tools"].get(mapped_tool) or {}).get("compatible") is not True)
+        if argv is None or incompatible:
+            if incompatible:
+                reason = f"{mapped_tool} version {versions.get(mapped_tool)} is outside the supported range"
+            elif check_id == "database-security-advisor":
+                reason = "supabase Security Advisor is not enabled by operator config or is blocked for the linked project"
+            elif check_id == "static-source-analysis" and versions.get("semgrep"):
                 reason = "semgrep config path is required in the operator config (semgrep.config)"
-            elif check_id in TOOL_SPECS.values() or check_id in ("secret-scan", "dependency-scan", "static-source-analysis",
-                                                                  "workflow-analysis", "database-policy-tests"):
-                name = next((k for k, (c, _t) in TOOL_SPECS.items() if c == check_id), check_id)
-                reason = f"{name} is not installed or not configured"
+            elif check_id in CHECK_TO_TOOL:
+                reason = f"{mapped_tool} is not installed or not configured"
             else:
                 reason = f"no adapter or configured command for required check {check_id}"
             state["steps"][check_id] = unavailable_step(check_id, reason, ctx)
@@ -653,7 +689,8 @@ def do_run(args):
     ai_jobs = []
     providers = config.get("providers") or {}
     if plan["mode"] != "FAST" or plan["require_independent"]:
-        if (providers.get("openqodex") or {}).get("enabled", True) and versions.get("openqodex"):
+        if ((providers.get("openqodex") or {}).get("enabled", True) and versions.get("openqodex")
+                and (found["tools"].get("openqodex") or {}).get("compatible") is True):
             ai_jobs.append("openqodex")
     deepsec_cfg = providers.get("deepsec") or {}
     if deepsec_cfg.get("enabled"):
@@ -663,6 +700,14 @@ def do_run(args):
             note = "deepsec not run: requires operator command config and --authorize-deepsec"
             notes.append(note)
             state["steps"]["review:deepsec"] = unavailable_step("review:deepsec", note, ctx)
+    reusable_jobs = []
+    for kind in ai_jobs:
+        existing = state["steps"].get(f"review:{kind}")
+        if existing and step_reusable(existing, ctx):
+            notes.append(f"reused completed step review:{kind}")
+        else:
+            reusable_jobs.append(kind)
+    ai_jobs = reusable_jobs
     max_ai = max(1, int(budgets.get("max_ai_reviews", 2)))
     if ai_jobs:
         with concurrent.futures.ThreadPoolExecutor(max_workers=min(max_ai, len(ai_jobs))) as pool:
@@ -699,6 +744,13 @@ def normalize_ingested(finding, repo):
                   "blocking": bool(finding.get("blocking", False))}
     if finding.get("cwe"):
         normalized["cwe"] = finding["cwe"]
+    raw_occurrences = finding.get("occurrences")
+    occurrence_holder = {"occurrences": [{"line": normalized["line"], "source": "ingested"}]}
+    incoming = {"occurrences": [dict(item) for item in (raw_occurrences or []) if isinstance(item, dict)]}
+    union_occurrences(occurrence_holder, incoming)
+    occurrences = occurrence_holder["occurrences"]
+    if occurrences:
+        normalized["occurrences"] = occurrences
     normalized["fingerprint"] = gate.finding_id(normalized)
     normalized["blocking"] = gate.blocking(normalized)
     if "fingerprint" in finding and finding["fingerprint"] != normalized["fingerprint"]:
@@ -707,14 +759,36 @@ def normalize_ingested(finding, repo):
     return normalized
 
 
+def confined_artifact(run_dir, reference):
+    run_dir = Path(run_dir).resolve()
+    path = (run_dir / reference).resolve()
+    if run_dir not in path.parents:
+        raise ValueError(f"artifact reference escapes the run directory: {reference}")
+    return path
+
+
 def do_ingest(args):
-    run_dir = Path(args.run_dir)
+    run_dir = Path(args.run_dir).resolve()
     plan = load_json(run_dir / "plan.json")
     state = load_json(run_dir / "state.json")
     payload = load_json(args.file)
+    if payload.get("snapshot_id") != plan["snapshot_id"]:
+        raise ValueError("ingested report snapshot_id does not match the plan snapshot_id")
+    if payload.get("plan_id") != plan["plan_id"]:
+        raise ValueError("ingested report plan_id does not match the plan plan_id")
     repo = Path(args.repo).resolve()
     findings = [normalize_ingested(item, repo) for item in payload.get("findings", [])]
     coverage_paths = payload.get("coverage_paths") or []
+    outside = [path for path in coverage_paths if path not in plan["paths"]]
+    if outside:
+        raise ValueError(f"ingested coverage_paths outside the plan paths: {outside}")
+    execution = payload.get("execution")
+    if execution:
+        execution = dict(execution)
+        for artifact in execution.get("artifacts", []):
+            path = confined_artifact(run_dir, artifact["reference"])
+            if not path.is_file() or sha256_file(path) != artifact["sha256"]:
+                raise ValueError(f"ingested execution artifact missing or hash mismatch: {artifact['reference']}")
     coverage = [{"path": path, "status": "reviewed", "evidence": payload.get("evidence") or "ingested reviewer coverage",
                  "boundaries": sorted(b for b, paths in plan["independent_boundaries"].items() if path in paths)}
                 for path in coverage_paths]
@@ -726,13 +800,24 @@ def do_ingest(args):
                          for boundary in plan["independent_boundaries"] if path in plan["independent_boundaries"][boundary]}
         complete = required_pairs <= covered_pairs
     has_confirmed_blocking = any(f["state"] == "confirmed" and gate.blocking(f) for f in findings)
+    status = "FAIL" if has_confirmed_blocking else "PASS" if complete else "INCOMPLETE"
+    if execution:
+        outcome = execution.get("outcome")
+        allowed = {"PASS": ("passed", "findings"), "FAIL": ("failed", "findings"), "INCOMPLETE": ("error",)}
+        if outcome is not None and outcome not in allowed[status]:
+            raise ValueError(f"ingested execution outcome {outcome} disagrees with record status {status}")
+        if outcome == "error" and findings:
+            raise ValueError("ingested error-outcome execution cannot carry finding references")
     record = {"reviewer": args.reviewer, "role": args.role, "snapshot_id": plan["snapshot_id"],
-              "status": "FAIL" if has_confirmed_blocking else "PASS" if complete else "INCOMPLETE",
+              "status": status,
               "evidence": payload.get("evidence") or "ingested reviewer report",
               "finding_refs": sorted(f["fingerprint"] for f in findings), "coverage": coverage}
-    if payload.get("execution"):
-        record["execution"] = payload["execution"]
-    state["reviews_ingested"] = [r for r in state.get("reviews_ingested", []) if r["record"]["reviewer"] != args.reviewer]
+    if execution:
+        record["execution"] = execution
+    def _base_name(name):
+        return name[: -len("-ingested")] if name.endswith("-ingested") else name
+    state["reviews_ingested"] = [r for r in state.get("reviews_ingested", [])
+                                 if _base_name(r["record"]["reviewer"]) != args.reviewer]
     state["reviews_ingested"].append({"record": record, "findings": findings})
     if args.role == "primary":
         record["reviewer"] = record["reviewer"] if args.reviewer != "host" else "host-ingested"
@@ -743,7 +828,7 @@ def do_ingest(args):
 
 
 def do_triage(args):
-    run_dir = Path(args.run_dir)
+    run_dir = Path(args.run_dir).resolve()
     state = load_json(run_dir / "state.json")
     found = 0
     pools = [state["steps"][k]["findings"] for k in state["steps"]]
@@ -764,11 +849,14 @@ def do_triage(args):
 
 
 def do_handoff(args):
-    run_dir = Path(args.run_dir)
+    run_dir = Path(args.run_dir).resolve()
     plan = load_json(run_dir / "plan.json")
     config, _ = load_config(args.config)
     lines = [f"# {args.kind} review handoff", "", f"Snapshot: `{plan['snapshot_id']}`", f"Plan: `{plan['plan_id']}`",
-             f"Mode: {plan['mode']}  Risk: {plan['risk']}", "", "Changed paths:"]
+             f"Mode: {plan['mode']}  Risk: {plan['risk']}",
+             f"Immutable workspace: `{run_dir / 'workspace'}` (inspect this tree, not the live checkout)",
+             "Ingest is rejected unless the payload carries the exact snapshot_id and plan_id above. "
+             "Claim coverage only for paths actually reviewed.", "", "Changed paths:"]
     lines += [f"- `{path}`" for path in plan["paths"]]
     lines += ["", "Independent boundaries:"]
     lines += [f"- `{b}`: {', '.join(paths)}" for b, paths in sorted(plan["independent_boundaries"].items())] or ["- none"]
@@ -786,7 +874,8 @@ def do_handoff(args):
                   "Record the run receipts and artifacts with ingest-review or the execution record."]
     else:
         lines += ["", "Review every changed path against the originating spec and traced security boundaries.",
-                  "Return ingest JSON: {\"evidence\": \"...\", \"coverage_paths\": [\"...\"], \"findings\": [{\"rule\": \"...\", \"path\": \"...\", \"symbol\": \"...\", \"line\": 1, \"title\": \"...\", \"severity\": \"high\", \"category\": \"security\", \"blocking\": true, \"evidence\": \"...\", \"impact\": \"...\", \"remediation\": \"...\"}]}"]
+                  f"Return ingest JSON including \"snapshot_id\": \"{plan['snapshot_id']}\" and \"plan_id\": \"{plan['plan_id']}\": "
+                  "{\"evidence\": \"...\", \"coverage_paths\": [\"...\"], \"findings\": [{\"rule\": \"...\", \"path\": \"...\", \"symbol\": \"...\", \"line\": 1, \"title\": \"...\", \"severity\": \"high\", \"category\": \"security\", \"blocking\": true, \"evidence\": \"...\", \"impact\": \"...\", \"remediation\": \"...\"}]}"]
     target = run_dir / f"handoff-{args.kind}.md"
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
@@ -849,6 +938,8 @@ def main():
     ver.add_argument("--registry-sha256")
     ver.add_argument("--attestation")
     ver.add_argument("--attestation-sha256")
+    ver.add_argument("--require-attestation-hmac", action="store_true")
+    ver.add_argument("--attestation-key-env")
     args = parser.parse_args()
     try:
         if args.command == "preflight":
@@ -885,6 +976,10 @@ def main():
                 argv += ["--attestation", str(args.attestation)]
             if args.attestation_sha256:
                 argv += ["--attestation-sha256", args.attestation_sha256]
+            if getattr(args, "require_attestation_hmac", False):
+                argv += ["--require-attestation-hmac"]
+            if getattr(args, "attestation_key_env", None):
+                argv += ["--attestation-key-env", args.attestation_key_env]
             result = subprocess.run(argv, capture_output=True, text=True)
             print(result.stdout, end="")
             print(result.stderr, end="", file=sys.stderr)

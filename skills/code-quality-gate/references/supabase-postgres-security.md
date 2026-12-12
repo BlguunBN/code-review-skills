@@ -63,16 +63,23 @@ supabase test db   # pgTAP authorization tests, requires `supabase start`
 when the operator has explicitly configured remote advisors. Record which
 checks ran locally and which results came from an approved advisor run.
 
-Write pgTAP authorization tests that set the role and JWT claims, then
-assert row visibility and denial:
+Write pgTAP authorization tests that switch to the nonprivileged API role
+and set synthetic JWT claims, then assert row visibility and denial. Use
+UUID-shaped synthetic identities, grant the test role only the access a real
+client has, and never run policy assertions as the table owner, because the
+owner bypasses RLS and the test would pass vacuously:
 
 ```sql
 BEGIN;
 SELECT plan(2);
-SELECT set_config('request.jwt.claims', '{"sub":"user-a","tenant_id":"t1"}', true);
+-- Fixture rows belong to tenant A (11111111-1111-4111-8111-111111111111).
+SET LOCAL ROLE authenticated;
+SELECT set_config('request.jwt.claims',
+  '{"sub":"22222222-2222-4222-8222-222222222222","role":"authenticated","tenant_id":"11111111-1111-4111-8111-111111111111"}', true);
 SELECT is((SELECT count(*) FROM notes), 1::bigint, 'user sees own tenant rows');
-SELECT throws_ok($q$INSERT INTO notes(tenant_id, body) VALUES ('t2', 'x')$q$,
+SELECT throws_ok($q$INSERT INTO notes(tenant_id, body) VALUES ('33333333-3333-4333-8333-333333333333', 'x')$q$,
                  '42501', NULL, 'cross-tenant insert denied');
+RESET ROLE;
 SELECT * FROM finish();
 ROLLBACK;
 ```

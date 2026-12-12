@@ -9,7 +9,7 @@
     "private-data": ["src/reports/private/**"]
   },
   "surface_checks": {
-    "database": ["database-policy-tests"],
+    "database": ["database-lint", "database-policy-tests"],
     "authorization": ["authorization-tests"],
     "tenant": ["authorization-tests"],
     "api": ["api-contract-tests"],

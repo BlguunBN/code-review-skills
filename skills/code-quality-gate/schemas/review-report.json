@@ -87,7 +87,16 @@
         "state": {"enum": ["confirmed", "refuted", "unverified", "resolved"]},
         "category": {"enum": ["security", "quality"]},
         "blocking": {"type": "boolean"},
-        "cwe": {"type": "string", "pattern": "^CWE-[1-9][0-9]*$"}
+        "cwe": {"type": "string", "pattern": "^CWE-[1-9][0-9]*$"},
+        "occurrences": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/occurrence"}}
+      }
+    },
+    "occurrence": {
+      "type": "object", "additionalProperties": false,
+      "required": ["line", "source"],
+      "properties": {
+        "line": {"type": "integer", "minimum": 1},
+        "source": {"$ref": "#/$defs/text"}
       }
     }
   }

@@ -1,6 +1,8 @@
 import importlib.util
 import hashlib
+import hmac
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -43,8 +45,10 @@ class GateTests(unittest.TestCase):
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(data, encoding="utf-8", newline="\n")
 
-    def run_gate(self, command, *args):
-        return subprocess.run([sys.executable, GATE, command, "--repo", self.repo, *args], text=True, capture_output=True)
+    def run_gate(self, command, *args, env=None):
+        merged = {**os.environ, **env} if env else None
+        return subprocess.run([sys.executable, GATE, command, "--repo", self.repo, *args],
+                              text=True, capture_output=True, env=merged)
 
     def plan(self, *args):
         result = self.run_gate("plan", *args)
@@ -77,18 +81,25 @@ class GateTests(unittest.TestCase):
     def digest(self, path):
         return hashlib.sha256(path.read_bytes()).hexdigest()
 
-    def attest(self, report, *, runs=None, registry=None):
+    def attest(self, report, *, runs=None, registry=None, hmac_key=None):
         self.report_path.write_text(json.dumps(report), encoding="utf-8")
         attestation = {"version": 1, "issuer": "Trusted fixture runner", "plan_id": report["plan_id"],
                        "report_sha256": self.digest(self.report_path), "registry_sha256": self.digest(registry) if registry else None,
                        "verified_runs": runs if runs is not None else [item["execution"]["reference"]
                            for item in (*report["checks"], *report["reviews"]) if "execution" in item]}
+        if hmac_key:
+            bound = {"plan_id": attestation["plan_id"], "report_sha256": attestation["report_sha256"],
+                     "registry_sha256": attestation["registry_sha256"],
+                     "verified_runs": sorted(set(attestation["verified_runs"])),
+                     "issuer": attestation["issuer"], "version": attestation["version"]}
+            encoded = json.dumps(bound, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()
+            attestation["provenance_hmac"] = hmac.new(hmac_key.encode(), encoded, hashlib.sha256).hexdigest()
         self.attestation.write_text(json.dumps(attestation), encoding="utf-8")
         return ("--attestation", self.attestation, "--attestation-sha256", self.digest(self.attestation))
 
-    def verify(self, report, *args, command="verify"):
+    def verify(self, report, *args, command="verify", env=None):
         self.report_path.write_text(json.dumps(report), encoding="utf-8")
-        return self.run_gate(command, self.report_path, *args)
+        return self.run_gate(command, self.report_path, *args, env=env)
 
     def finding(self, severity="high", state="confirmed", blocking=False, category="quality"):
         fields = {"rule": "access-rule", "path": "auth/policy.ts", "symbol": "canRead"}
@@ -421,6 +432,32 @@ class GateTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         report["reviews"][1]["execution"]["reference"] = report["reviews"][0]["execution"]["reference"]
         self.assertIn("execution references must be distinct", self.verify(report, *args, *self.attest(report)).stderr)
+
+
+    def test_finding_occurrences_are_validated(self):
+        self.write("README.md", "# Candidate\n")
+        plan = self.plan()
+        report = self.report(plan)
+        finding = self.finding(state="refuted", category="security")
+        finding["occurrences"] = [{"line": 3, "source": "gitleaks"}, {"line": 9, "source": "gitleaks"}]
+        report["findings"] = [finding]
+        self.assertEqual(self.verify(report).returncode, 0)
+        finding["occurrences"] = [{"line": 3, "source": "gitleaks"}, {"line": 3, "source": "gitleaks"}]
+        result = self.verify(report)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("occurrence", result.stderr)
+
+    def test_strict_attestation_provenance_hmac(self):
+        self.write("README.md", "# Candidate\n")
+        args = self.strict_args()
+        report = self.report(self.plan(*args))
+        trust = self.attest(report, hmac_key="fixture-key")
+        env = {"GATE_ATTESTATION_KEY": "fixture-key"}
+        result = self.verify(report, *args, *trust, "--require-attestation-hmac", env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        result = self.verify(report, *args, *trust, "--require-attestation-hmac",
+                             env={"GATE_ATTESTATION_KEY": "wrong-key"})
+        self.assertEqual(result.returncode, 2)
 
 
 if __name__ == "__main__":

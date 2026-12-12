@@ -34,9 +34,9 @@ The unified CLI in [`scripts/review.py`](skills/code-quality-gate/scripts/review
 
 ```powershell
 python skills/code-quality-gate/scripts/review.py preflight --repo .
-python skills/code-quality-gate/scripts/review.py run --repo . --profile my-profile.json --out .review-gate/run1
-python skills/code-quality-gate/scripts/review.py triage .review-gate/run1 <fingerprint-prefix> refuted "test evidence"
-python skills/code-quality-gate/scripts/review.py verify .review-gate/run1/report.json --repo .
+python skills/code-quality-gate/scripts/review.py run --repo . --profile my-profile.json --run-dir .review-gate/run1
+python skills/code-quality-gate/scripts/review.py triage --run-dir .review-gate/run1 --fingerprint <fingerprint-prefix> --state refuted --reason "test evidence"
+python skills/code-quality-gate/scripts/review.py verify --run-dir .review-gate/run1 --repo .
 ```
 
 Scanner adapters exist for Gitleaks, OSV-Scanner, Semgrep, Zizmor, and Supabase `db lint`. OpenQodex runs as an independent reviewer when installed. Trail of Bits skills and Deepsec stay operator-driven handoffs through the `handoff` command. Deepsec never runs without an explicit `--authorize-deepsec` flag.

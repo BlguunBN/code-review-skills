@@ -4,6 +4,7 @@
 import argparse
 from fnmatch import fnmatchcase
 import hashlib
+import hmac
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -28,7 +29,7 @@ SURFACES = {
 HIGH_SURFACES = {"authorization", "tenant", "database", "private-data", "secrets", "ci"}
 ROUTES = {
     "authorization": ("authorization-tests",), "tenant": ("authorization-tests",),
-    "database": ("database-policy-tests",), "api": ("static-source-analysis", "api-contract-tests"),
+    "database": ("database-lint", "database-policy-tests"), "api": ("static-source-analysis", "api-contract-tests"),
     "frontend": ("static-source-analysis",), "private-data": ("static-source-analysis", "data-handling-tests"),
     "secrets": ("secret-scan",), "supply-chain": ("dependency-scan",), "ci": ("workflow-analysis",),
 }
@@ -207,7 +208,7 @@ def finding_id(item):
 
 def validate_finding(item):
     text_fields = ("rule", "symbol", "title", "impact", "evidence", "remediation")
-    keys(item, (*text_fields, "fingerprint", "path", "line", "severity", "state", "blocking"), "finding", ("cwe", "category"))
+    keys(item, (*text_fields, "fingerprint", "path", "line", "severity", "state", "blocking"), "finding", ("cwe", "category", "occurrences"))
     require(all(nonempty(item[field]) for field in text_fields) and relative_path(item["path"]), "invalid finding text or path")
     require(type(item["line"]) is int and item["line"] > 0, "invalid finding line")
     require(item["severity"] in ("critical", "high", "medium", "low", "info"), "invalid severity")
@@ -217,6 +218,17 @@ def validate_finding(item):
         require(isinstance(item["cwe"], str) and re.fullmatch(r"CWE-[1-9][0-9]*", item["cwe"]), "invalid CWE identifier")
     if "category" in item:
         require(item["category"] in ("security", "quality"), "invalid finding category")
+    if "occurrences" in item:
+        occurrences = item["occurrences"]
+        require(isinstance(occurrences, list), "invalid finding occurrences")
+        seen = set()
+        for occurrence in occurrences:
+            keys(occurrence, ("line", "source"), "finding occurrence")
+            require(type(occurrence["line"]) is int and occurrence["line"] > 0, "invalid finding occurrence line")
+            require(nonempty(occurrence["source"]), "invalid finding occurrence source")
+            marker = (occurrence["line"], occurrence["source"])
+            require(marker not in seen, "duplicate finding occurrence")
+            seen.add(marker)
 
 
 def blocking(issue):
@@ -314,7 +326,7 @@ def authenticate_runs(args, plan, report, report_sha256, registry_sha256):
         return {"mode": "consistency-only", "execution_evidence": "unauthenticated"}
     require(args.attestation and args.attestation_sha256, "strict mode requires --attestation and --attestation-sha256")
     attestation, digest = read_document(args.attestation, args.attestation_sha256)
-    keys(attestation, ("version", "plan_id", "report_sha256", "registry_sha256", "issuer", "verified_runs"), "attestation")
+    keys(attestation, ("version", "plan_id", "report_sha256", "registry_sha256", "issuer", "verified_runs"), "attestation", ("provenance_hmac",))
     require(type(attestation["version"]) is int and attestation["version"] == 1, "unsupported attestation version")
     require(attestation["plan_id"] == plan["plan_id"] and attestation["report_sha256"] == report_sha256, "attestation does not bind this plan and report")
     require(attestation["registry_sha256"] == registry_sha256, "attestation does not bind this finding registry")
@@ -322,6 +334,18 @@ def authenticate_runs(args, plan, report, report_sha256, registry_sha256):
     verified = strings(attestation["verified_runs"], "verified runs")
     declared = [item["execution"]["reference"] for item in (*report["checks"], *report["reviews"]) if item.get("execution")]
     require(set(verified) == set(declared), "attestation must cover each execution reference")
+    if "provenance_hmac" in attestation:
+        require(is_digest(attestation["provenance_hmac"]), "invalid attestation provenance HMAC")
+    if getattr(args, "require_attestation_hmac", False):
+        require("provenance_hmac" in attestation, "attestation provenance HMAC is required")
+        key_env = getattr(args, "attestation_key_env", None) or "GATE_ATTESTATION_KEY"
+        key = os.environ.get(key_env, "")
+        require(bool(key), f"attestation key environment variable {key_env} is not set")
+        bound = {"plan_id": attestation["plan_id"], "report_sha256": attestation["report_sha256"],
+                 "registry_sha256": attestation["registry_sha256"], "verified_runs": sorted(set(verified)),
+                 "issuer": attestation["issuer"], "version": attestation["version"]}
+        expected = hmac.new(key.encode(), encoded(bound), hashlib.sha256).hexdigest()
+        require(hmac.compare_digest(expected, attestation["provenance_hmac"]), "attestation provenance HMAC mismatch")
     return {"mode": "strict", "execution_evidence": "externally-attested", "issuer": attestation["issuer"], "attestation_sha256": digest}
 
 
@@ -407,6 +431,8 @@ def main():
             command.add_argument("--registry-sha256")
             command.add_argument("--attestation")
             command.add_argument("--attestation-sha256")
+            command.add_argument("--require-attestation-hmac", action="store_true")
+            command.add_argument("--attestation-key-env")
     mark = commands.add_parser("fingerprint")
     for field in ("rule", "path", "symbol"):
         mark.add_argument(field)
