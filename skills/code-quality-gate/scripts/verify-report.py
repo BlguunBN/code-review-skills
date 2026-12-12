@@ -248,8 +248,8 @@ def validate_execution(item, name, strict):
         return
     keys(execution, ("reference", "tool", "tool_version", "outcome", "exit_code", "artifacts"), "execution")
     require(all(nonempty(execution[key]) for key in ("reference", "tool", "tool_version")), "invalid execution identity")
-    outcomes = {"PASS": ("passed", "findings") if name == "reviewer" else ("passed",),
-                "FAIL": ("failed", "findings"), "INCOMPLETE": ("error",), "NOT_REQUIRED": ()}
+    outcomes = {"PASS": ("passed", "findings"), "FAIL": ("failed", "findings"),
+                "INCOMPLETE": ("error",), "NOT_REQUIRED": ()}
     require(execution["outcome"] in outcomes[status], "execution outcome disagrees with status")
     require((execution["outcome"] == "findings") == bool(finding_refs), "findings outcome requires finding references")
     exit_code = execution["exit_code"]
@@ -368,9 +368,19 @@ def readiness(plan, report, registry):
             blockers.append(f"blocking finding: {issue['title']}")
         elif issue["state"] == "unverified":
             gaps.append(f"unverified blocking finding: {issue['title']}")
+    severity_rank = {name: rank for rank, name in enumerate(("info", "low", "medium", "high", "critical"))}
     for identifier, issue in registry.items():
-        if issue["state"] in ("confirmed", "unverified") and identifier not in findings:
+        if issue["state"] not in ("confirmed", "unverified"):
+            continue
+        reported = findings.get(identifier)
+        if reported is None:
             gaps.append(f"open registry finding omitted: {issue['title']}")
+        elif reported["state"] == "resolved":
+            continue
+        elif not open_blocker(reported):
+            gaps.append(f"open registry finding downgraded in report: {issue['title']}")
+        elif severity_rank[reported["severity"]] < severity_rank[issue["severity"]]:
+            gaps.append(f"open registry finding severity lowered in report: {issue['title']}")
     verdict = "FAIL" if blockers else "INCOMPLETE" if gaps else "PASS"
     require(report["verdict"] == verdict, f"reported verdict {report['verdict']} disagrees with {verdict}: {'; '.join(blockers + gaps)}")
     return {"verdict": verdict, "snapshot_id": plan["snapshot_id"], "blockers": blockers, "gaps": gaps, "optional_check_failures": optional_failures}

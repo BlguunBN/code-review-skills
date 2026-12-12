@@ -242,6 +242,12 @@ class GateTests(unittest.TestCase):
         self.assertIn("open registry finding omitted", self.verify(report, *args).stdout)
         report["findings"] = [{**issue, "severity": "low", "state": "unverified", "line": 10}]
         self.assertIn("unverified blocking finding", self.verify(report, *args).stdout)
+        report["findings"] = [{**issue, "state": "refuted"}]
+        report["verdict"] = "INCOMPLETE"
+        refuted = self.verify(report, *args)
+        self.assertEqual(refuted.returncode, 1)
+        self.assertIn("open registry finding downgraded", refuted.stdout)
+        report["findings"] = [{**issue, "severity": "low", "state": "unverified", "line": 10}]
         saved = self.verify(report, *args, command="registry")
         self.assertTrue(json.loads(saved.stdout)["findings"][0]["blocking"])
         report["findings"][0]["state"] = "resolved"
@@ -356,6 +362,37 @@ class GateTests(unittest.TestCase):
         issue["state"] = "unverified"
         report["verdict"] = "INCOMPLETE"
         self.assertIn("unverified blocking finding", self.verify(report).stdout)
+
+    def required_scanner_report(self, issue, verdict):
+        self.write("README.md", "candidate\n")
+        self.profile.write_text(json.dumps({"version": 1, "required_checks": ["secret-scan"]}), encoding="utf-8")
+        plan = self.plan("--profile", self.profile)
+        report = self.report(plan, checks=["secret-scan"], verdict=verdict)
+        record = report["checks"][0]
+        record.update(status="PASS", execution=self.execution("scan/1", "findings", 1), finding_refs=[issue["fingerprint"]])
+        report["findings"] = [issue]
+        return report
+
+    def test_required_scanner_pass_with_refuted_findings(self):
+        issue = self.finding(severity="high", state="refuted", blocking=True, category="security")
+        report = self.required_scanner_report(issue, "PASS")
+        result = self.verify(report, "--profile", self.profile)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["verdict"], "PASS")
+
+    def test_required_scanner_pass_cannot_hide_confirmed_blocking_finding(self):
+        issue = self.finding(severity="high", state="confirmed", blocking=True, category="security")
+        report = self.required_scanner_report(issue, "FAIL")
+        result = self.verify(report, "--profile", self.profile)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("blocking finding", result.stdout)
+
+    def test_required_scanner_pass_with_unverified_blocking_finding_is_incomplete(self):
+        issue = self.finding(severity="high", state="unverified", blocking=True, category="security")
+        report = self.required_scanner_report(issue, "INCOMPLETE")
+        result = self.verify(report, "--profile", self.profile)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("unverified blocking finding", result.stdout)
 
     def test_strict_registry_must_match_the_attested_input(self):
         self.write("README.md", "candidate\n")

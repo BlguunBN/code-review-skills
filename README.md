@@ -28,6 +28,21 @@ Hosts can perform direct reviews with local file access. A host without an indep
 
 For pre-PR readiness, use [strict mode](skills/code-quality-gate/references/pre-pr-gate.md) with a trusted policy digest and an external execution attestation. The verifier binds a [structured report](skills/code-quality-gate/schemas/review-report.json) to its current Git snapshot and checks independent coverage across high-risk boundaries and paths. Consistency mode remains available to inspect draft evidence. See the [security review guide](skills/code-quality-gate/references/security-review.md) and [reviewer adapters](skills/code-quality-gate/references/independent-review.md) for optional inputs. Repository tools and policies govern which checks to run and which providers may receive files.
 
+## V3 executable gate
+
+The unified CLI in [`scripts/review.py`](skills/code-quality-gate/scripts/review.py) runs tool discovery, a pinned plan, deterministic scanners, and optional reviewer adapters, then assembles a report for the unchanged verifier. It needs only Python 3.11+, Git, and whichever scanner binaries the active profile requires.
+
+```powershell
+python skills/code-quality-gate/scripts/review.py preflight --repo .
+python skills/code-quality-gate/scripts/review.py run --repo . --profile my-profile.json --out .review-gate/run1
+python skills/code-quality-gate/scripts/review.py triage .review-gate/run1 <fingerprint-prefix> refuted "test evidence"
+python skills/code-quality-gate/scripts/review.py verify .review-gate/run1/report.json --repo .
+```
+
+Scanner adapters exist for Gitleaks, OSV-Scanner, Semgrep, Zizmor, and Supabase `db lint`. OpenQodex runs as an independent reviewer when installed. Trail of Bits skills and Deepsec stay operator-driven handoffs through the `handoff` command. Deepsec never runs without an explicit `--authorize-deepsec` flag.
+
+For a strict verdict, an operator outside the implementation agent runs [`scripts/attest-report.py`](skills/code-quality-gate/scripts/attest-report.py) on the report and run directory, then verification consumes the attestation. See [the V3 plan](docs/V3-PLAN.md) and [migration notes](docs/MIGRATION-V2.1-V3.md). Supabase and PostgreSQL changes follow the [security reference](skills/code-quality-gate/references/supabase-postgres-security.md).
+
 ## Verify and evaluate
 
 Run `python -m unittest discover -s evals -v` for the regression tests. The [GitHub Actions workflow](.github/workflows/regressions.yml) runs the same suite on Python 3.11 on Windows and Ubuntu. See the [benchmark](evals/benchmark.md) for the multi-file Git cases, scoring, measured token use, and timing.
