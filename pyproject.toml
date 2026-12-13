@@ -6,6 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "code-review-skills"
 version = "4.1.0"
 description = "Skill-native, local-first executable code review gate"
+license = {text = "MIT"}
 requires-python = ">=3.11"
 dependencies = []
 
@@ -51,9 +52,14 @@ py-modules = ["reviewgate"]
 ]
 "share/reviewgate/skills/code-quality-gate/scripts" = [
     "skills/code-quality-gate/scripts/attest-report.py",
+    "skills/code-quality-gate/scripts/providers.py",
+    "skills/code-quality-gate/scripts/reporting.py",
     "skills/code-quality-gate/scripts/review.py",
     "skills/code-quality-gate/scripts/review_findings.py",
     "skills/code-quality-gate/scripts/review_workspace.py",
+    "skills/code-quality-gate/scripts/runners.py",
+    "skills/code-quality-gate/scripts/scanners.py",
+    "skills/code-quality-gate/scripts/store.py",
     "skills/code-quality-gate/scripts/verify-report.py",
 ]
 "share/reviewgate/skills/code-review" = [

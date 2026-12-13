@@ -1,0 +1,112 @@
+{
+  "items": [
+    {
+      "id": "RG-009",
+      "title": "Envelope self-attestation from state.json",
+      "criteria": "done-criteria: forged dict flag never yields verified_pass",
+      "status": "done",
+      "evidence": "build_envelope no longer reads state attestation_verified; verified_pass only via VERIFIED_THIS_RUN set in pre-pr after verifier rc0; forged correct-dict regression passes",
+      "tests": "test_forged_attestation_flag_does_not_yield_verified_pass + pre_pr verified + schema envelopes OK; full Windows suite 91 tests OK skipped=4",
+      "block_reason": ""
+    },
+    {
+      "id": "RG-010",
+      "title": "Ingested execution trust at attestation",
+      "criteria": "empty accepted execution alone never attests verified",
+      "status": "done",
+      "evidence": "attest-report accepted branch now requires non-empty hash-bound artifacts, tool+tool_version identity, outcome in passed/findings/failed; parser error executions also require artifacts; empty artifacts tamper regression refuses attestation",
+      "tests": "test_attester_rejects_empty_accepted_execution OK; full Windows suite 92 tests OK skipped=4",
+      "block_reason": ""
+    },
+    {
+      "id": "RG-001",
+      "title": "Execution isolation and env allowlist",
+      "criteria": "child env scrubbed, cwd inside workspace",
+      "status": "done",
+      "evidence": "run_process always passes _child_env scrubbed env (allowlist core vars, FAKE_ test knobs, operator REVIEWGATE_CHILD_ENV_PASSTHROUGH names only); version probes now run with cwd HERE not candidate cwd; scanner/hook/AI children already cwd workspace source",
+      "tests": "test_child_tool_env_is_scrubbed_of_secrets OK; full Windows suite 93 tests OK skipped=4",
+      "block_reason": ""
+    },
+    {
+      "id": "RG-006",
+      "title": "Trusted config roots",
+      "criteria": "explicit config provenance enforced at attestation",
+      "status": "done",
+      "evidence": "strict run refuses in-repo explicit --config without --config-sha256 pin; pin mismatch rc2; REVIEWGATE_TRUSTED_CONFIG root enforced when set; attester enforces explicit config by default for strict plans unless --allow-candidate-config",
+      "tests": "test_strict_refuses_in_repo_config_without_pin OK; full Windows suite 94 tests OK skipped=4",
+      "block_reason": ""
+    },
+    {
+      "id": "RG-003",
+      "title": "Attestation proves execution",
+      "criteria": "mandatory pinned HMAC in strict mode",
+      "status": "done",
+      "evidence": "verifier authenticate_runs requires provenance HMAC unconditionally in strict mode; attester auto-emits HMAC for strict plans (args.require_provenance or plan strict); regression test_strict_attestation_without_hmac_fails passes",
+      "tests": "test_strict_attestation_without_hmac_fails + test_strict_attestation_provenance_hmac + test_pre_pr_pending_attestation_then_verified + test_triage_refuted_and_ingested_primary_passes_and_resumes OK; full Windows suite 95 tests OK skipped=4",
+      "block_reason": ""
+    },
+    {
+      "id": "RG-008",
+      "title": "Launcher override hardening",
+      "criteria": "REVIEWGATE_SCRIPTS cannot shadow installed assets silently",
+      "status": "done",
+      "evidence": "installed share/ under sys.prefix resolves before checkout copy; dead reviewgate_assets branch removed; docstring matches code order; REVIEWGATE_SCRIPTS warns on stderr as trusted unverified input and is ignored when argv contains --strict; decoy checkout review.py does not shadow installed stub via main()",
+      "tests": "evals.test_launcher 5 tests OK (installed beats decoy, override warns non-strict, override ignored strict, dead assets removed, main runs installed); real launcher doctor --json exit 0; full Windows suite 100 tests OK skipped=4",
+      "block_reason": ""
+    },
+    {
+      "id": "RG-004",
+      "title": "Supabase expected-state binding",
+      "criteria": "expected schema manifest, not hash alone",
+      "status": "done",
+      "evidence": "supabase.expected_schema_sha256 operator pin: runner compares schema identity hook digest to pin, mismatch downgrades step to error with schema_identity_mismatch and status note; attester --require-schema-identity refuses mismatched steps; matching pin passes",
+      "tests": "test_supabase_expected_schema_pin_mismatch_downgrades_step + test_supabase_schema_identity_hook_binds_step OK; full Windows suite 101 tests OK skipped=4",
+      "block_reason": ""
+    },
+    {
+      "id": "RG-012",
+      "title": "License for original material",
+      "criteria": "owner decision: pick license text",
+      "status": "done",
+      "evidence": "MIT LICENSE added (Copyright 2026 BlguunBN, owner-chosen 2026-09-03); pyproject license = {text = MIT}; wheel data-files scripts list updated with store/runners/scanners/providers/reporting modules from RG-007 split; all data-files paths verified on disk (setuptools not installed locally so no wheel build run)",
+      "tests": "pyproject parses via tomllib, license field MIT, zero missing data-files, LICENSE present",
+      "block_reason": ""
+    },
+    {
+      "id": "RG-005",
+      "title": "Coverage honesty",
+      "criteria": "coverage claims carry artifact-bound semantics",
+      "status": "done",
+      "evidence": "verifier requires artifact-bound execution for any reviewed coverage claim (any mode); coverage outside plan paths rejected (tested); SECURITY-MODEL now calls coverage accounting records and states mandatory strict HMAC; ingested-review fixtures bind artifacts",
+      "tests": "test_coverage_outside_snapshot_is_rejected + test_reviewed_coverage_requires_artifact_bound_execution OK; full Windows suite 103 tests OK skipped=4",
+      "block_reason": ""
+    },
+    {
+      "id": "RG-002",
+      "title": "Content-aware risk routing v2",
+      "criteria": "stdlib ast and churn input alongside patterns",
+      "status": "done",
+      "evidence": "verify-report content_signals (stdlib ast): sensitive-symbol/import escalation for Python, manifest-change escalation, high-churn via git log --name-only -30 (>=5 touches); reasons recorded as risk_reasons in plan.json and escalate change-wide boundary to high risk; filename surfaces remain floor",
+      "tests": "test_sensitive_python_symbol_escalates_risk_with_reason + test_manifest_change_escalates_risk_with_reason + test_plain_python_does_not_escalate + test_high_churn_escalates_risk_with_reason OK; full Windows suite 107 tests OK skipped=4",
+      "block_reason": ""
+    },
+    {
+      "id": "RG-007",
+      "title": "Split review.py monolith",
+      "criteria": "review.py under 400 lines, suites green",
+      "status": "done",
+      "evidence": "review.py split into store.py/runners.py/scanners.py/providers.py/reporting.py; review.py 305 lines; fixed dropped imports (_workspace in scanners/providers, Step/bind_step in providers, say/require in review, CHECK_TO_TOOL/version_compatible/ruleset_sha256s re-exports for attest-report and tests)",
+      "tests": "full Windows suite 107 tests OK skipped=4",
+      "block_reason": ""
+    },
+    {
+      "id": "RG-011",
+      "title": "Benchmark evidence V4.3",
+      "criteria": "owner decision: budget and models, then pre-registered runs",
+      "status": "blocked",
+      "evidence": "",
+      "tests": "",
+      "block_reason": "owner decision 2026-09-03: benchmark V4.3 skipped by owner. No spend, no model list, no runs. Docs state NOT RUN."
+    }
+  ]
+}

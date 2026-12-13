@@ -21,14 +21,14 @@ The verifier in `verify-report.py` stays independent from the runner in `review.
 - Every declared execution has at least one hashed artifact.
 - Parser-backed inventories match recorded findings exactly, including severity, category, state, blocking, and occurrences.
 - Attestation runs cover every declared execution reference.
-- Optional provenance HMAC binds plan, report, registry, verified runs, issuer, and version to the operator key.
+- A provenance HMAC is mandatory in strict mode. It binds plan, report, registry, verified runs, issuer, and version to the operator key.
 
 ## What strict mode does not prove
 
 - HMAC proves authenticity only against whoever holds the key. It does not prove a review happened.
 - Hash matching proves report to artifact consistency. It does not prove tools executed.
 - A separate directory does not equal a sandbox. Workspace verification detects change. It does not prevent change.
-- Coverage states prove a reviewer claimed a boundary with evidence. They do not prove the review was competent.
+- Coverage entries are accounting records. They prove a reviewer claimed a path and boundary with evidence text. They do not prove the review was competent. A reviewed claim requires an artifact-bound execution record; paths outside the plan snapshot are rejected.
 
 ## Workspace integrity
 

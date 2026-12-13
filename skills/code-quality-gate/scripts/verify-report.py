@@ -2,6 +2,7 @@
 """Plan and verify a local review. Requires Python 3.11 and Git."""
 
 import argparse
+import ast
 from fnmatch import fnmatchcase
 import hashlib
 import hmac
@@ -35,6 +36,17 @@ ROUTES = {
 }
 SCOPE = ("committed", "staged", "working")
 SHA256 = re.compile(r"[0-9a-f]{64}")
+MANIFEST_NAMES = {
+    "package.json", "package-lock.json", "yarn.lock", "pnpm-lock.yaml",
+    "requirements.txt", "pipfile.lock", "poetry.lock", "gemfile.lock", "composer.lock",
+    "go.mod", "go.sum", "cargo.toml", "cargo.lock", "pyproject.toml",
+}
+SENSITIVE_PARTS = {
+    "auth", "authn", "authz", "authenticate", "authorization", "authorize",
+    "session", "cookie", "password", "passwd", "secret", "token", "credential",
+    "crypto", "encrypt", "decrypt", "eval", "exec", "compile", "permission", "rbac",
+}
+SENSITIVE_IMPORTS = {"subprocess", "ctypes", "socket", "importlib"}
 
 
 def require(condition, message):
@@ -163,6 +175,62 @@ def matches(path, pattern):
     return fnmatchcase(path, pattern) or (pattern.startswith("**/") and fnmatchcase(path, pattern[3:]))
 
 
+def content_signals(repo, paths):
+    """Content-aware escalation reasons (WP-8). Filename surfaces stay the
+    floor; these signals only escalate risk and are recorded in the plan."""
+    reasons = []
+    for path in paths:
+        if PurePosixPath(path).name.lower() in MANIFEST_NAMES:
+            reasons.append(f"manifest-change:{path}")
+        if PurePosixPath(path).suffix.lower() != ".py":
+            continue
+        target = Path(repo).joinpath(*PurePosixPath(path).parts)
+        try:
+            source = target.read_bytes()[:512 * 1024]
+        except OSError:
+            continue
+        try:
+            tree = ast.parse(source.decode(errors="replace"))
+        except (SyntaxError, ValueError):
+            continue
+        seen = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                roots = [alias.name.split(".")[0] for alias in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                roots = [node.module.split(".")[0]]
+            else:
+                roots = []
+            for root in roots:
+                if root in SENSITIVE_IMPORTS and root not in seen:
+                    seen.add(root)
+                    reasons.append(f"sensitive-import:{path}:{root}")
+            names = []
+            if isinstance(node, ast.Name):
+                names.append(node.id)
+            elif isinstance(node, ast.Attribute):
+                names.append(node.attr)
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                names.append(node.name)
+            for name in names:
+                parts = {part for part in re.split(r"[^a-z0-9]+", name.lower()) if part} | {name.lower()}
+                if parts & SENSITIVE_PARTS and name not in seen:
+                    seen.add(name)
+                    reasons.append(f"sensitive-symbol:{path}:{name}")
+    if paths:
+        try:
+            log = git(repo, "log", "--name-only", "--format=", "-30", "--", *paths)
+        except ValueError:
+            log = b""
+        touched = {path: 0 for path in paths}
+        for line in log.decode(errors="replace").splitlines():
+            line = line.strip()
+            if line in touched:
+                touched[line] += 1
+        reasons.extend(f"high-churn:{path}" for path, count in touched.items() if count >= 5)
+    return sorted(set(reasons))
+
+
 def make_plan(args):
     require(not args.strict or (args.profile and args.policy_sha256), "strict mode requires --profile and --policy-sha256")
     require(not args.policy_sha256 or args.profile, "--policy-sha256 requires --profile")
@@ -177,6 +245,9 @@ def make_plan(args):
     boundaries = {name: paths if name in args.surface else routed[name] for name in surfaces & HIGH_SURFACES}
     if high_paths or args.min_risk == "high":
         boundaries["change-wide"] = paths if args.min_risk == "high" else high_paths
+    reasons = content_signals(args.repo, paths)
+    if reasons:
+        boundaries["change-wide"] = paths
     risk = "high" if boundaries else args.min_risk
     default_risk = "low" if paths and all(PurePosixPath(p).suffix in {".md", ".txt", ".po"} for p in paths) else "standard"
     risk = max(risk, default_risk, args.min_risk, key=RISKS.index)
@@ -192,6 +263,7 @@ def make_plan(args):
         "risk": risk, "mode": mode, "surfaces": sorted(surfaces), "paths": paths,
         "suggested_checks": sorted({check for surface in surfaces for check in ROUTES[surface]}),
         "required_checks": sorted(checks), "require_independent": risk == "high", "independent_boundaries": boundaries,
+        "risk_reasons": reasons,
         "require_registry": policy.get("require_registry", False),
     }
     return {**plan, "plan_id": fingerprint(plan)}
@@ -297,6 +369,10 @@ def validate_evidence(item, name, plan):
         require(item["role"] in ("primary", "independent"), "invalid reviewer role")
         coverage = by_key(item["coverage"], "path", validate_coverage)
         require(set(coverage) <= set(plan["paths"]), "reviewer coverage includes paths outside the comparison")
+        if any(entry["status"] == "reviewed" for entry in coverage.values()):
+            execution = item.get("execution") or {}
+            require(bool(execution.get("artifacts")),
+                    f"reviewed coverage requires artifact-bound execution: {item[name]}")
         for path, entry in coverage.items():
             require(all(path in plan["independent_boundaries"].get(boundary, []) for boundary in entry["boundaries"]),
                     f"coverage boundary does not apply to path: {path}")
@@ -354,18 +430,16 @@ def authenticate_runs(args, plan, report, report_sha256, registry_sha256):
     verified = strings(attestation["verified_runs"], "verified runs")
     declared = [item["execution"]["reference"] for item in (*report["checks"], *report["reviews"]) if item.get("execution")]
     require(set(verified) == set(declared), "attestation must cover each execution reference")
-    if "provenance_hmac" in attestation:
-        require(is_digest(attestation["provenance_hmac"]), "invalid attestation provenance HMAC")
-    if getattr(args, "require_attestation_hmac", False):
-        require("provenance_hmac" in attestation, "attestation provenance HMAC is required")
-        key_env = getattr(args, "attestation_key_env", None) or "GATE_ATTESTATION_KEY"
-        key = os.environ.get(key_env, "")
-        require(bool(key), f"attestation key environment variable {key_env} is not set")
-        bound = {"plan_id": attestation["plan_id"], "report_sha256": attestation["report_sha256"],
-                 "registry_sha256": attestation["registry_sha256"], "verified_runs": sorted(set(verified)),
-                 "issuer": attestation["issuer"], "version": attestation["version"]}
-        expected = hmac.new(key.encode(), encoded(bound), hashlib.sha256).hexdigest()
-        require(hmac.compare_digest(expected, attestation["provenance_hmac"]), "attestation provenance HMAC mismatch")
+    require("provenance_hmac" in attestation, "strict mode requires an attestation provenance HMAC")
+    require(is_digest(attestation["provenance_hmac"]), "invalid attestation provenance HMAC")
+    key_env = getattr(args, "attestation_key_env", None) or "GATE_ATTESTATION_KEY"
+    key = os.environ.get(key_env, "")
+    require(bool(key), f"attestation key environment variable {key_env} is not set")
+    bound = {"plan_id": attestation["plan_id"], "report_sha256": attestation["report_sha256"],
+             "registry_sha256": attestation["registry_sha256"], "verified_runs": sorted(set(verified)),
+             "issuer": attestation["issuer"], "version": attestation["version"]}
+    expected = hmac.new(key.encode(), encoded(bound), hashlib.sha256).hexdigest()
+    require(hmac.compare_digest(expected, attestation["provenance_hmac"]), "attestation provenance HMAC mismatch")
     return {"mode": "strict", "execution_evidence": "externally-attested", "issuer": attestation["issuer"], "attestation_sha256": digest}
 
 

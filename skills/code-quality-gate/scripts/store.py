@@ -1,0 +1,399 @@
+#!/usr/bin/env python3
+"""Run-state store extracted from review.py (RG-007): shared helpers and
+globals, config loading, ingest/triage/handoff commands, report assembly."""
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path, PurePosixPath
+
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+import importlib.util
+
+VERIFIER = HERE / "verify-report.py"
+VERIFIER_SPEC = importlib.util.spec_from_file_location("gate_verifier_store", VERIFIER)
+gate = importlib.util.module_from_spec(VERIFIER_SPEC)
+VERIFIER_SPEC.loader.exec_module(gate)
+
+import review_workspace as _workspace
+
+from review_findings import (
+    PARSERS, SEVERITY_ORDER, STATE_RANK, dedupe, extract_coverage_paths, extract_coverage_records, generic_findings,
+    generic_parse, occurrence_id, load_json, make_finding, map_severity, merge_finding, parse_deepsec, parse_gitleaks,
+    parse_openqodex, parse_osv, parse_semgrep, parse_zizmor, relpath, sha256_file, union_occurrences, write_json,
+)
+TOOL_SPECS = {
+    "gitleaks": ("secret-scan", ["--version"]),
+    "semgrep": ("static-source-analysis", ["--version"]),
+    "osv-scanner": ("dependency-scan", ["--version"]),
+    "zizmor": ("workflow-analysis", ["--version"]),
+    "supabase": ("database-lint", ["--version"]),
+    "openqodex": (None, ["--version"]),
+}
+CHECK_TO_TOOL = {"secret-scan": "gitleaks", "dependency-scan": "osv-scanner",
+                 "static-source-analysis": "semgrep", "workflow-analysis": "zizmor",
+                 "database-lint": "supabase", "database-policy-tests": "supabase",
+                 "database-security-advisor": "supabase"}
+SUPPORTED_VERSIONS = {"gitleaks": (8, 19), "osv-scanner": (2, 0), "semgrep": (1, 0),
+                      "zizmor": (1, 0), "supabase": (2, 0), "openqodex": (0, 29)}
+
+
+QUIET = False
+
+
+def say(text=""):
+    if not QUIET:
+        print(text)
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+ENVELOPE_DONE = False
+VERIFIED_THIS_RUN = False
+
+
+def execution_record(step):
+    return {"reference": f"{step['id']}/run-1", "tool": step["tool"], "tool_version": step["tool_version"],
+            "outcome": step["outcome"], "exit_code": step["exit_code"], "artifacts": step["artifacts"]}
+
+
+def disposition(step, findings_by_fp):
+    if step["outcome"] == "error":
+        return "INCOMPLETE"
+    if step["outcome"] == "failed":
+        return "FAIL"
+    if step["outcome"] == "findings":
+        issues = [findings_by_fp[fp] for fp in (f["fingerprint"] for f in step["findings"]) if fp in findings_by_fp]
+        if any(issue["state"] == "confirmed" and gate.blocking(issue) for issue in issues):
+            return "FAIL"
+    # Coverage incompleteness stays a readiness gap, not a status downgrade:
+    # the verifier only accepts INCOMPLETE status with an error execution.
+    return "PASS"
+
+
+
+def coverage_entries_from_records(records, covered_paths, evidence):
+    grouped = {}
+    for record in records or []:
+        bucket = grouped.setdefault(record["path"], {"reviewed": set(), "omitted": set(), "incomplete": set()})
+        bucket[record["status"]].add(record["boundary"])
+    entries = []
+    for path in sorted(set(covered_paths) | set(grouped)):
+        bucket = grouped.get(path, {"reviewed": set(), "omitted": set(), "incomplete": set()})
+        entries.append({"path": path, "status": "reviewed", "evidence": evidence,
+                        "boundaries": sorted(bucket["reviewed"]),
+                        "omitted_boundaries": sorted(bucket["omitted"]),
+                        "incomplete_boundaries": sorted(bucket["incomplete"])})
+    return entries
+
+
+def assemble(run_dir, registry_path=None):
+    run_dir = Path(run_dir).resolve()
+    plan = load_json(run_dir / "plan.json")
+    state = load_json(run_dir / "state.json")
+    for ingested in state.get("reviews_ingested", []):
+        if ingested["record"].get("snapshot_id") != plan["snapshot_id"]:
+            raise ValueError("ingested review snapshot_id does not match the plan")
+    steps = {key: value for key, value in state["steps"].items() if not key.startswith("review:")}
+    merged = {}
+    for step in state["steps"].values():
+        for finding in step["findings"]:
+            merge_finding(merged, finding)
+    # Ingested findings merge before any status is derived so a confirmed
+    # ingested finding cannot be discarded by first-wins ordering.
+    for ingested in state.get("reviews_ingested", []):
+        for finding in ingested["findings"]:
+            merge_finding(merged, finding)
+    findings = [merged[key] for key in sorted(merged)]
+    checks = []
+    for check_id in sorted(steps):
+        step = steps[check_id]
+        checks.append({"id": check_id, "snapshot_id": plan["snapshot_id"],
+                       "status": disposition(step, merged),
+                       "evidence": step.get("status_note") or f"{step['tool']} run reference {check_id}/run-1",
+                       "finding_refs": [] if step["outcome"] == "error" else sorted(f["fingerprint"] for f in step["findings"]),
+                       "execution": execution_record(step)})
+    reviews = [{"reviewer": "host", "role": "primary", "snapshot_id": plan["snapshot_id"], "status": "INCOMPLETE",
+                "evidence": "host review pending; run handoff and ingest-review", "finding_refs": [], "coverage": []}]
+    for key, step in state["steps"].items():
+        if not key.startswith("review:"):
+            continue
+        kind = key.split(":", 1)[1]
+        covered_paths = [path for path in step.get("coverage_paths", []) if path in plan["paths"]]
+        coverage = coverage_entries_from_records(step.get("coverage_records") or [], covered_paths,
+                                                 f"{kind} execution {kind}/run-1")
+        status = disposition(step, merged)
+        evidence = step.get("status_note") or f"{step['tool']} independent review"
+        reviews.append({"reviewer": kind, "role": "independent", "snapshot_id": plan["snapshot_id"],
+                        "status": status,
+                        "evidence": evidence,
+                        "finding_refs": [] if step["outcome"] == "error" else sorted(f["fingerprint"] for f in step["findings"]),
+                        "coverage": coverage,
+                        "execution": execution_record(step)})
+    for ingested in state.get("reviews_ingested", []):
+        reviews.append(ingested["record"])
+    if any(review["reviewer"] == "host-ingested" for review in reviews):
+        reviews = [review for review in reviews if review["reviewer"] != "host"]
+    report = {"version": 2, "snapshot_id": plan["snapshot_id"], "plan_id": plan["plan_id"],
+              "verdict": "INCOMPLETE", "checks": checks, "reviews": reviews, "findings": findings}
+    registry = {}
+    if registry_path:
+        registry = {f["fingerprint"]: f for f in load_json(registry_path).get("findings", [])}
+    verdict, result = None, None
+    for candidate in ("PASS", "FAIL", "INCOMPLETE"):
+        report["verdict"] = candidate
+        try:
+            result = gate.readiness(plan, report, registry)
+            verdict = candidate
+            break
+        except ValueError as error:
+            if not str(error).startswith("reported verdict"):
+                raise
+    if verdict is None:
+        raise ValueError("could not compute a consistent verdict")
+    write_json(run_dir / "report.json", report)
+    return report, result
+
+
+def load_config(path):
+    config = load_json(path) if path else {}
+    repo = Path(config.get("_repo", "."))
+    return config, repo
+
+
+def ruleset_sha256s(config, repo, source):
+    result = {}
+    def digest_path(path):
+        path = Path(path)
+        if not path.is_absolute():
+            in_source = Path(source) / path
+            path = in_source if in_source.exists() else Path(repo) / path
+        if path.is_file():
+            return sha256_file(path)
+        if path.is_dir():
+            digest = hashlib.sha256()
+            for entry in sorted(p for p in path.rglob("*") if p.is_file()):
+                digest.update(entry.relative_to(path).as_posix().encode())
+                digest.update(entry.read_bytes())
+            return digest.hexdigest()
+        return None
+    semgrep_conf = ((config.get("semgrep") or {}).get("config") or "")
+    if semgrep_conf:
+        result["semgrep"] = digest_path(semgrep_conf)
+    gitleaks_conf = ((config.get("gitleaks") or {}).get("config") or "")
+    if gitleaks_conf:
+        result["gitleaks"] = digest_path(gitleaks_conf)
+    supabase_parts = []
+    migrations = Path(source) / "supabase" / "migrations"
+    if migrations.is_dir():
+        digest = hashlib.sha256()
+        for entry in sorted(p for p in migrations.rglob("*") if p.is_file()):
+            digest.update(entry.relative_to(migrations).as_posix().encode())
+            digest.update(entry.read_bytes())
+        supabase_parts.append(digest.hexdigest())
+    config_path = Path(source) / "supabase" / "config.toml"
+    if config_path.is_file():
+        supabase_parts.append(sha256_file(config_path))
+    ref_path = Path(source) / "supabase" / ".temp" / "project-ref"
+    if ref_path.is_file():
+        supabase_parts.append(sha256_file(ref_path))
+    if supabase_parts:
+        result["supabase"] = hashlib.sha256("|".join(supabase_parts).encode()).hexdigest()
+    return result
+
+
+def normalize_ingested(finding, repo):
+    if not all(finding.get(k) for k in ("rule", "path", "symbol")):
+        raise ValueError("ingested finding requires rule, path, symbol")
+    normalized = {"rule": finding["rule"], "path": relpath(finding["path"], repo), "symbol": finding["symbol"],
+                  "line": int(finding.get("line", 1)), "title": finding.get("title") or finding["rule"],
+                  "impact": finding.get("impact") or "Reviewer reported impact.",
+                  "evidence": finding.get("evidence") or "Reviewer evidence.",
+                  "remediation": finding.get("remediation") or "Reviewer remediation.",
+                  "severity": finding.get("severity") or "medium",
+                  "state": finding.get("state") or "unverified",
+                  "category": finding.get("category") or "quality",
+                  "blocking": bool(finding.get("blocking", False))}
+    if finding.get("cwe"):
+        normalized["cwe"] = finding["cwe"]
+    raw_occurrences = finding.get("occurrences")
+    occurrence_holder = {"occurrences": [{"line": normalized["line"], "source": "ingested"}]}
+    incoming = {"occurrences": [dict(item) for item in (raw_occurrences or []) if isinstance(item, dict)]}
+    union_occurrences(occurrence_holder, incoming)
+    occurrences = occurrence_holder["occurrences"]
+    if occurrences:
+        normalized["occurrences"] = occurrences
+    normalized["fingerprint"] = gate.finding_id(normalized)
+    for occurrence in normalized.get("occurrences", []):
+        occurrence.setdefault("id", occurrence_id(normalized["fingerprint"], occurrence))
+    normalized["blocking"] = gate.blocking(normalized)
+    if "fingerprint" in finding and finding["fingerprint"] != normalized["fingerprint"]:
+        raise ValueError("ingested finding fingerprint does not match rule/path/symbol")
+    gate.validate_finding(normalized)
+    return normalized
+
+
+def confined_artifact(run_dir, reference):
+    run_dir = Path(run_dir).resolve()
+    path = (run_dir / reference).resolve()
+    if run_dir not in path.parents:
+        raise ValueError(f"artifact reference escapes the run directory: {reference}")
+    return path
+
+
+def do_ingest(args):
+    run_dir = Path(args.run_dir).resolve()
+    plan = load_json(run_dir / "plan.json")
+    state = load_json(run_dir / "state.json")
+    payload = load_json(args.file)
+    if payload.get("snapshot_id") != plan["snapshot_id"]:
+        raise ValueError("ingested report snapshot_id does not match the plan snapshot_id")
+    if payload.get("plan_id") != plan["plan_id"]:
+        raise ValueError("ingested report plan_id does not match the plan plan_id")
+    repo = Path(args.repo).resolve()
+    findings = [normalize_ingested(item, repo) for item in payload.get("findings", [])]
+    coverage_paths = payload.get("coverage_paths") or []
+    outside = [path for path in coverage_paths if path not in plan["paths"]]
+    if outside:
+        raise ValueError(f"ingested coverage_paths outside the plan paths: {outside}")
+    execution = payload.get("execution")
+    if execution:
+        execution = dict(execution)
+        for artifact in execution.get("artifacts", []):
+            path = confined_artifact(run_dir, artifact["reference"])
+            if not path.is_file() or sha256_file(path) != artifact["sha256"]:
+                raise ValueError(f"ingested execution artifact missing or hash mismatch: {artifact['reference']}")
+    required_pairs = {(b, p) for b, paths in plan["independent_boundaries"].items() for p in paths}
+    records = []
+    for raw_record in payload.get("coverage_records") or []:
+        if not isinstance(raw_record, dict):
+            raise ValueError("ingested coverage_records entries must be objects")
+        record_path = relpath(raw_record.get("path") or raw_record.get("file") or "", repo)
+        boundary = raw_record.get("boundary") or raw_record.get("surface")
+        record_status = raw_record.get("status") or raw_record.get("state") or "reviewed"
+        if record_status not in ("reviewed", "omitted", "incomplete"):
+            raise ValueError(f"invalid ingested coverage record status: {record_status}")
+        if record_path not in plan["paths"]:
+            raise ValueError(f"ingested coverage record path outside the plan paths: {record_path}")
+        if (boundary, record_path) not in required_pairs:
+            raise ValueError(f"ingested coverage record boundary does not apply to path: {boundary} {record_path}")
+        records.append({"path": record_path, "boundary": boundary, "status": record_status})
+    coverage = coverage_entries_from_records(records, coverage_paths,
+                                             payload.get("evidence") or "ingested reviewer coverage")
+    if args.role == "primary":
+        reviewed_paths = set(coverage_paths) | {r["path"] for r in records if r["status"] == "reviewed"}
+        complete = reviewed_paths >= set(plan["paths"])
+    else:
+        covered_pairs = {(r["boundary"], r["path"]) for r in records if r["status"] == "reviewed"}
+        complete = required_pairs <= covered_pairs
+    has_confirmed_blocking = any(f["state"] == "confirmed" and gate.blocking(f) for f in findings)
+    status = "FAIL" if has_confirmed_blocking else "PASS" if complete else "INCOMPLETE"
+    if execution:
+        outcome = execution.get("outcome")
+        allowed = {"PASS": ("passed", "findings"), "FAIL": ("failed", "findings"), "INCOMPLETE": ("error",)}
+        if outcome is not None and outcome not in allowed[status]:
+            raise ValueError(f"ingested execution outcome {outcome} disagrees with record status {status}")
+        if outcome == "error" and findings:
+            raise ValueError("ingested error-outcome execution cannot carry finding references")
+    record = {"reviewer": args.reviewer, "role": args.role, "snapshot_id": plan["snapshot_id"],
+              "status": status,
+              "evidence": payload.get("evidence") or "ingested reviewer report",
+              "finding_refs": sorted(f["fingerprint"] for f in findings), "coverage": coverage}
+    if execution:
+        record["execution"] = execution
+    def _base_name(name):
+        return name[: -len("-ingested")] if name.endswith("-ingested") else name
+    state["reviews_ingested"] = [r for r in state.get("reviews_ingested", [])
+                                 if _base_name(r["record"]["reviewer"]) != args.reviewer]
+    state["reviews_ingested"].append({"record": record, "findings": findings})
+    if args.role == "primary":
+        record["reviewer"] = record["reviewer"] if args.reviewer != "host" else "host-ingested"
+    state.pop("attestation_verified", None)
+    write_json(run_dir / "state.json", state)
+    report, readiness = assemble(run_dir, args.registry)
+    say(json.dumps({"verdict": readiness["verdict"], "blockers": readiness["blockers"], "gaps": readiness["gaps"]}, indent=2))
+    return 0 if readiness["verdict"] == "PASS" else 1
+
+
+def do_triage(args):
+    run_dir = Path(args.run_dir).resolve()
+    state = load_json(run_dir / "state.json")
+    selector = getattr(args, "occurrence", None)
+    pools = [state["steps"][k]["findings"] for k in state["steps"]]
+    pools += [r["findings"] for r in state.get("reviews_ingested", [])]
+    def matches(finding):
+        return finding["fingerprint"] == args.fingerprint
+    def occurrence_matches(occurrence):
+        label = f"{occurrence.get('source')}:{occurrence.get('line')}"
+        return selector in (occurrence.get("id") or "", occurrence.get("native_id") or "", label)
+    if selector:
+        any_hit = any(occurrence_matches(occ) for pool in pools for finding in pool if matches(finding)
+                      for occ in finding.get("occurrences", []))
+        if not any_hit:
+            print(f"review: unknown occurrence {selector} for finding {args.fingerprint}", file=sys.stderr)
+            return 2
+    found = 0
+    for pool in pools:
+        for finding in pool:
+            if matches(finding):
+                if selector:
+                    for occurrence in finding.get("occurrences", []):
+                        if occurrence_matches(occurrence):
+                            occurrence["state"] = args.state
+                            found += 1
+                else:
+                    finding["state"] = args.state
+                    found += 1
+                finding["evidence"] += f" Triaged {args.state}: {args.reason}"
+    if not found:
+        print(f"review: unknown finding {args.fingerprint}", file=sys.stderr)
+        return 2
+    state.pop("attestation_verified", None)
+    write_json(run_dir / "state.json", state)
+    _report, readiness = assemble(run_dir, args.registry)
+    say(json.dumps({"verdict": readiness["verdict"], "blockers": readiness["blockers"], "gaps": readiness["gaps"]}, indent=2))
+    return 0 if readiness["verdict"] == "PASS" else 1
+
+
+def do_handoff(args):
+    run_dir = Path(args.run_dir).resolve()
+    plan = load_json(run_dir / "plan.json")
+    config, _ = load_config(args.config)
+    lines = [f"# {args.kind} review handoff", "", f"Snapshot: `{plan['snapshot_id']}`", f"Plan: `{plan['plan_id']}`",
+             f"Mode: {plan['mode']}  Risk: {plan['risk']}",
+             f"Immutable workspace: `{run_dir / 'workspace'}` (inspect this tree, not the live checkout)",
+             "Ingest is rejected unless the payload carries the exact snapshot_id and plan_id above. "
+             "Claim coverage only for paths actually reviewed.", "", "Changed paths:"]
+    lines += [f"- `{path}`" for path in plan["paths"]]
+    lines += ["", "Independent boundaries:"]
+    lines += [f"- `{b}`: {', '.join(paths)}" for b, paths in sorted(plan["independent_boundaries"].items())] or ["- none"]
+    if args.kind == "tob":
+        skills_dir = ((config.get("providers") or {}).get("trailofbits") or {}).get("skills_dir") or ""
+        lines += ["", "Load only the relevant installed Trail of Bits methodology (upstream CC-BY-SA-4.0; content is not copied here):"]
+        for plugin in ("differential-review", "audit-context-building", "variant-analysis"):
+            found = "found" if skills_dir and (Path(skills_dir) / "plugins" / plugin).is_dir() else "not located at configured path"
+            lines.append(f"- `{plugin}` ({found})")
+    elif args.kind == "deepsec":
+        lines += ["", "Deepsec is optional and read-only here. Do not upload sensitive source or enroll the repository without explicit operator authorization.",
+                  "Record uncovered paths and budget interruptions; preserve prior unresolved findings as existing, not new."]
+    elif args.kind == "openqodex":
+        lines += ["", "Fallback host-agent flow: run `openqodex review --agent` for a brief, write `agent-findings.json`, then run `openqodex review --finalize`.",
+                  "Record the run receipts and artifacts with ingest-review or the execution record."]
+    else:
+        lines += ["", "Review every changed path against the originating spec and traced security boundaries.",
+                  f"Return ingest JSON including \"snapshot_id\": \"{plan['snapshot_id']}\" and \"plan_id\": \"{plan['plan_id']}\": "
+                  "{\"evidence\": \"...\", \"coverage_paths\": [\"...\"], \"findings\": [{\"rule\": \"...\", \"path\": \"...\", \"symbol\": \"...\", \"line\": 1, \"title\": \"...\", \"severity\": \"high\", \"category\": \"security\", \"blocking\": true, \"evidence\": \"...\", \"impact\": \"...\", \"remediation\": \"...\"}]}"]
+    target = run_dir / f"handoff-{args.kind}.md"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+    say(str(target))
+    return 0

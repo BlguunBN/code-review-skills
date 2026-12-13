@@ -46,7 +46,8 @@ class GateTests(unittest.TestCase):
         target.write_text(data, encoding="utf-8", newline="\n")
 
     def run_gate(self, command, *args, env=None):
-        merged = {**os.environ, **env} if env else None
+        merged = {**os.environ, **(env or {})}
+        merged.setdefault("GATE_ATTESTATION_KEY", "fixture-key")
         return subprocess.run([sys.executable, GATE, command, "--repo", self.repo, *args],
                               text=True, capture_output=True, env=merged)
 
@@ -64,9 +65,11 @@ class GateTests(unittest.TestCase):
         if independent:
             reviews.append({**evidence, "reviewer": "reviewer", "role": "independent", "coverage": [entry.copy() for entry in coverage]})
         check_records = [{**evidence, "id": c} for c in checks]
+        for record in reviews:
+            record["execution"] = self.execution(record.get("reviewer"))
         if plan["strict"]:
-            for record in (*reviews, *check_records):
-                record["execution"] = self.execution(record.get("reviewer", record.get("id")))
+            for record in check_records:
+                record["execution"] = self.execution(record.get("id"))
         return {"version": 2, "snapshot_id": sid, "plan_id": plan["plan_id"], "verdict": verdict,
                 "checks": check_records, "reviews": reviews, "findings": []}
 
@@ -81,7 +84,7 @@ class GateTests(unittest.TestCase):
     def digest(self, path):
         return hashlib.sha256(path.read_bytes()).hexdigest()
 
-    def attest(self, report, *, runs=None, registry=None, hmac_key=None):
+    def attest(self, report, *, runs=None, registry=None, hmac_key="fixture-key"):
         self.report_path.write_text(json.dumps(report), encoding="utf-8")
         attestation = {"version": 1, "issuer": "Trusted fixture runner", "plan_id": report["plan_id"],
                        "report_sha256": self.digest(self.report_path), "registry_sha256": self.digest(registry) if registry else None,
@@ -195,6 +198,35 @@ class GateTests(unittest.TestCase):
         plan = self.plan()
         self.assertEqual(plan["surfaces"], ["private-data", "tenant"])
         self.assertTrue(plan["require_independent"])
+
+    def test_sensitive_python_symbol_escalates_risk_with_reason(self):
+        self.write("util.py", "def verify_session_token(token):\n    return token\n")
+        plan = self.plan()
+        self.assertEqual(plan["risk"], "high")
+        self.assertTrue(plan["require_independent"])
+        self.assertTrue(any(reason.startswith("sensitive-symbol:util.py:")
+                            for reason in plan["risk_reasons"]), plan["risk_reasons"])
+
+    def test_manifest_change_escalates_risk_with_reason(self):
+        self.write("requirements.txt", "requests==2.0\n")
+        plan = self.plan()
+        self.assertEqual(plan["risk"], "high")
+        self.assertIn("manifest-change:requirements.txt", plan["risk_reasons"])
+
+    def test_plain_python_does_not_escalate(self):
+        self.write("plain.py", "def add(a, b):\n    return a + b\n")
+        plan = self.plan()
+        self.assertEqual(plan["risk"], "standard")
+        self.assertEqual(plan["risk_reasons"], [])
+
+    def test_high_churn_escalates_risk_with_reason(self):
+        for index in range(6):
+            self.write("churn_target.py", f"def add{index}(a, b):\n    return a + b\n")
+            self.git("add", "churn_target.py")
+            self.git("commit", "-qm", f"churn {index}")
+        self.write("churn_target.py", "def add_again(a, b):\n    return a + b\n")
+        plan = self.plan()
+        self.assertIn("high-churn:churn_target.py", plan["risk_reasons"])
 
     def test_policy_routes_and_required_checks(self):
         self.write("functions/private/list.ts", "fixture\n")
@@ -340,12 +372,31 @@ class GateTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertEqual(json.loads(result.stdout)["gaps"], ["missing independent coverage: tenant auth/tenant.ts"])
         report["reviews"].append({**report["reviews"][1], "reviewer": "tenant-reviewer",
+                                  "execution": self.execution("tenant-reviewer"),
                                   "coverage": [{"path": "auth/tenant.ts", "status": "reviewed", "boundaries": ["tenant"], "evidence": "Policy fixture"}]})
         report["verdict"] = "PASS"
         self.assertEqual(self.verify(report).returncode, 0)
         report["reviews"][0]["coverage"][0]["status"] = "omitted"
         report["verdict"] = "INCOMPLETE"
         self.assertIn("unreviewed primary path: README.md", self.verify(report).stdout)
+
+    def test_coverage_outside_snapshot_is_rejected(self):
+        self.write("README.md", "candidate\n")
+        report = self.report(self.plan())
+        report["reviews"][0]["coverage"].append(
+            {"path": "outside/snapshot.ts", "status": "reviewed",
+             "evidence": "claims a file that is not in the plan", "boundaries": []})
+        result = self.verify(report)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("outside the comparison", result.stderr)
+
+    def test_reviewed_coverage_requires_artifact_bound_execution(self):
+        self.write("README.md", "candidate\n")
+        report = self.report(self.plan())
+        del report["reviews"][0]["execution"]
+        result = self.verify(report)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("artifact-bound execution", result.stderr)
 
     def test_optional_failed_execution_is_visible(self):
         self.write("README.md", "candidate\n")
@@ -458,6 +509,15 @@ class GateTests(unittest.TestCase):
         result = self.verify(report, *args, *trust, "--require-attestation-hmac",
                              env={"GATE_ATTESTATION_KEY": "wrong-key"})
         self.assertEqual(result.returncode, 2)
+
+    def test_strict_attestation_without_hmac_fails(self):
+        self.write("README.md", "# Candidate\n")
+        args = self.strict_args()
+        report = self.report(self.plan(*args))
+        trust = self.attest(report, hmac_key="")
+        result = self.verify(report, *args, *trust)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("requires an attestation provenance HMAC", result.stderr)
 
     def test_occurrence_confirmed_state_blocks_despite_refuted_finding(self):
         self.write("README.md", "# Candidate\n")

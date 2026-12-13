@@ -1,0 +1,370 @@
+#!/usr/bin/env python3
+"""Process runners and run orchestration extracted from review.py (RG-007):
+tool discovery, version probes, verifier subprocess calls, plan/run commands."""
+import concurrent.futures
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path, PurePosixPath
+
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+VERIFIER = HERE / "verify-report.py"
+
+import review_findings as _findings
+import review_workspace as _workspace
+
+from review_findings import (
+    PARSERS, SEVERITY_ORDER, STATE_RANK, dedupe, extract_coverage_paths, extract_coverage_records, generic_findings,
+    generic_parse, occurrence_id, load_json, make_finding, map_severity, merge_finding, parse_deepsec, parse_gitleaks,
+    parse_openqodex, parse_osv, parse_semgrep, parse_zizmor, relpath, sha256_file, union_occurrences, write_json,
+)
+import store
+from store import (
+    CHECK_TO_TOOL, SUPPORTED_VERSIONS, TOOL_SPECS, assemble, coverage_entries_from_records,
+    disposition, execution_record, load_config, load_json, require, ruleset_sha256s, say, write_json,
+)
+def parse_version(text):
+    match = re.search(r"(\d+)\.(\d+)(?:\.(\d+))?", str(text or ""))
+    if not match:
+        return None
+    return tuple(int(part or 0) for part in match.groups())
+
+
+def version_compatible(name, text):
+    minimum = SUPPORTED_VERSIONS.get(name)
+    if minimum is None:
+        return None
+    parsed = parse_version(text)
+    if parsed is None:
+        return None
+    if minimum[0] == 0:
+        return parsed[0] == 0 and parsed[:2] >= minimum
+    return parsed[0] == minimum[0] and parsed >= minimum
+
+
+def implementation_fingerprint():
+    digest = hashlib.sha256()
+    for name in ("review.py", "review_findings.py", "review_workspace.py", "verify-report.py",
+         "store.py", "runners.py", "scanners.py", "providers.py", "reporting.py"):
+        path = HERE / name
+        digest.update(name.encode())
+        digest.update(path.read_bytes() if path.is_file() else b"missing")
+    return digest.hexdigest()
+
+
+def _kill_group(process):
+    try:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"], capture_output=True)
+        else:
+            import signal
+            os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+    except OSError:
+        try:
+            process.kill()
+        except OSError:
+            pass
+
+
+_CHILD_ENV_ALLOWLIST = {
+    "PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP", "TMPDIR",
+    "HOME", "USERPROFILE", "LANG", "LC_ALL", "TZ", "PYTHONIOENCODING", "PYTHONUTF8",
+    "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "APPDATA", "LOCALAPPDATA",
+}
+
+
+def _child_env(env=None):
+    """Scrubbed environment for tool children. Secrets never inherit.
+
+    Extra names pass only when the operator lists them in
+    REVIEWGATE_CHILD_ENV_PASSTHROUGH (comma separated). FAKE_* test knobs
+    pass so the fixture tools keep working under the test suite.
+    """
+    passthrough = {name.strip() for name in os.environ.get("REVIEWGATE_CHILD_ENV_PASSTHROUGH", "").split(",") if name.strip()}
+    source = os.environ if env is None else env
+    scrubbed = {}
+    for key, value in source.items():
+        if key.upper() in _CHILD_ENV_ALLOWLIST or key.startswith("FAKE_") or key in passthrough:
+            scrubbed[key] = value
+    return scrubbed
+
+
+def run_process(argv, cwd, timeout, env=None):
+    started = time.monotonic()
+    kwargs = {"cwd": str(cwd), "stdout": subprocess.PIPE, "stderr": subprocess.PIPE, "env": _child_env(env)}
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    else:
+        kwargs["start_new_session"] = True
+    try:
+        process = subprocess.Popen(argv, **kwargs)
+    except (FileNotFoundError, PermissionError, OSError) as error:
+        return {"exit_code": None, "stdout": b"", "stderr": str(error).encode(),
+                "seconds": round(time.monotonic() - started, 3), "error": "missing"}
+    try:
+        stdout, stderr = process.communicate(timeout=timeout)
+        return {"exit_code": process.returncode, "stdout": stdout, "stderr": stderr,
+                "seconds": round(time.monotonic() - started, 3), "error": None}
+    except subprocess.TimeoutExpired as error:
+        _kill_group(process)
+        try:
+            stdout, stderr = process.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            stdout, stderr = error.stdout or b"", b"timeout"
+        return {"exit_code": None, "stdout": stdout or b"", "stderr": stderr or b"timeout",
+                "seconds": round(time.monotonic() - started, 3), "error": "timeout"}
+
+def executable_prefix(name, config):
+    override = (config.get("executables") or {}).get(name)
+    if isinstance(override, list):
+        return [str(part) for part in override]
+    return [str(override)] if override else [name]
+
+
+def discover(name, config):
+    prefix = executable_prefix(name, config)
+    candidate = prefix[0]
+    if len(prefix) > 1:
+        path = prefix[-1] if Path(prefix[-1]).is_file() else None
+    else:
+        path = candidate if Path(candidate).is_file() else shutil.which(candidate)
+    if not path:
+        return {"name": name, "available": False, "path": None, "version": None, "note": f"{candidate} not found on PATH"}
+    return {"name": name, "available": True, "path": path, "version": None, "note": "", "argv_prefix": prefix}
+
+
+def probe_version(info, argv_tail):
+    if not info["available"]:
+        return info
+    result = run_process([*info.get("argv_prefix", [info["path"]]), *argv_tail], HERE, 15)
+    text = (result["stdout"] or result["stderr"]).decode(errors="replace").strip().splitlines()
+    info["version"] = text[0].strip()[:120] if text else None
+    if result["exit_code"] not in (0, None):
+        info["note"] = f"version probe exit {result['exit_code']}"
+    return info
+
+
+def preflight(config):
+    tools = {}
+    for name, (_check, tail) in TOOL_SPECS.items():
+        info = probe_version(discover(name, config), tail)
+        minimum = SUPPORTED_VERSIONS.get(name)
+        info["supported"] = f"{minimum[0]}.{minimum[1]}" if minimum else None
+        info["compatible"] = version_compatible(name, info["version"]) if info["available"] else None
+        tools[name] = info
+    deepsec_paths = [discover("deepsec", config)]
+    tools["deepsec"] = deepsec_paths[0]
+    tools["git"] = probe_version(discover("git", config), ["--version"])
+    return {"python": sys.version.split()[0], "platform": sys.platform, "tools": tools,
+            "notes": ["OpenQodex documents macOS/Linux support; Windows behavior relies on recorded exit codes and artifacts.",
+                      "Tool executables can be pinned through the operator config `executables` map."]}
+
+
+def verifier_call(command, args, extra):
+    argv = [sys.executable, str(VERIFIER), command, "--repo", str(args.repo), *extra]
+    result = subprocess.run(argv, capture_output=True, text=True)
+    return result
+
+
+def plan_args(args):
+    extra = ["--scope", args.scope, "--candidate", args.candidate, "--min-risk", args.min_risk]
+    if args.base:
+        extra += ["--base", args.base]
+    if args.profile:
+        extra += ["--profile", str(args.profile)]
+    if args.strict:
+        extra += ["--strict"]
+    if args.policy_sha256:
+        extra += ["--policy-sha256", args.policy_sha256]
+    for surface in args.surface or []:
+        extra += ["--surface", surface]
+    if args.architecture:
+        extra += ["--architecture"]
+    return extra
+
+
+def do_plan(args, run_dir=None):
+    result = verifier_call("plan", args, plan_args(args))
+    if result.returncode != 0:
+        print(result.stderr.strip(), file=sys.stderr)
+        return None, result.returncode
+    plan = json.loads(result.stdout)
+    if run_dir:
+        run_dir = Path(run_dir).resolve()
+        state_path = run_dir / "state.json"
+        existing = load_json(state_path) if state_path.is_file() else None
+        if existing and existing.get("plan_id") != plan["plan_id"] and existing.get("steps"):
+            print("review: snapshot or policy changed; completed steps belong to another plan (use a fresh run directory)", file=sys.stderr)
+            return None, 2
+        write_json(run_dir / "plan.json", plan)
+        state = existing or {"plan_id": plan["plan_id"], "steps": {}, "reviews_ingested": [], "notes": []}
+        state["plan_id"] = plan["plan_id"]
+        write_json(state_path, state)
+    return plan, 0
+
+
+def do_run(args):
+    from scanners import Step, discard_copy, disposable_copy, execute_scanner, scanner_command, step_reusable, store_step, unavailable_step
+    from providers import _job_error_step, run_ai_review
+    run_dir = Path(args.run_dir).resolve()
+    config_path = getattr(args, "config", None)
+    repo_candidate = Path(args.repo).resolve()
+    if run_dir.is_relative_to(repo_candidate):
+        if getattr(args, "strict", False):
+            raise ValueError("strict execution requires the run directory outside the repository")
+        probe = subprocess.run(["git", "-C", str(repo_candidate), "check-ignore", "-q",
+                                run_dir.relative_to(repo_candidate).as_posix() + "/"],
+                               capture_output=True)
+        if probe.returncode != 0:
+            raise ValueError("run directory inside the repository must be gitignored "
+                             "(add it to .gitignore) or moved outside the repository")
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / "raw").mkdir(exist_ok=True)
+    if getattr(args, "strict", False) and not config_path and (repo_candidate / "reviewgate.json").is_file():
+        raise ValueError("strict execution requires an explicit operator --config; "
+                         "candidate reviewgate.json is not trusted")
+    if getattr(args, "strict", False) and config_path:
+        cfg = Path(config_path).resolve()
+        pin = getattr(args, "config_sha256", None)
+        if pin and (not cfg.is_file() or hashlib.sha256(cfg.read_bytes()).hexdigest() != pin):
+            raise ValueError("explicit --config digest does not match the --config-sha256 pin")
+        trusted_root = os.environ.get("REVIEWGATE_TRUSTED_CONFIG")
+        if trusted_root and not pin and not cfg.is_relative_to(Path(trusted_root).resolve()):
+            raise ValueError("strict execution requires --config under REVIEWGATE_TRUSTED_CONFIG "
+                             "or pinned with --config-sha256")
+        if cfg.is_relative_to(repo_candidate) and not pin:
+            raise ValueError("strict execution refuses an in-repository --config "
+                             "without a --config-sha256 pin")
+    config_source = "explicit" if config_path else "none"
+    if not config_path and (repo_candidate / "reviewgate.json").is_file():
+        config_path = str(repo_candidate / "reviewgate.json")
+        config_source = "candidate-proposed"
+    config, _ = load_config(config_path)
+    plan, code = do_plan(args, run_dir)
+    if plan is None:
+        return code
+    repo = Path(args.repo).resolve()
+    source = _workspace.materialize(repo, plan, run_dir)
+    budgets = config.get("budgets") or {}
+    found = preflight(config)
+    versions = {name: tool["version"] for name, tool in found["tools"].items()}
+    commands_config = config.get("commands") or {}
+    check_ids = list(plan["required_checks"])
+    if plan["mode"] in ("STANDARD", "DEEP"):
+        for check_id in plan["suggested_checks"]:
+            tool_name, _argv, _parser = scanner_command(check_id, {"config": config, "versions": versions,
+                                                                   "repo": repo, "source": source,
+                                                                   "raw_dir": run_dir / "raw"})
+            if check_id not in check_ids and (tool_name or check_id in commands_config):
+                check_ids.append(check_id)
+    config_subset = {key: config.get(key) for key in ("commands", "executables", "providers", "semgrep", "gitleaks", "supabase")}
+    config_sha256 = hashlib.sha256(json.dumps(config_subset, sort_keys=True, default=str).encode()).hexdigest()
+    ctx = {"repo": repo, "source": source, "run_dir": run_dir, "raw_dir": run_dir / "raw", "config": config,
+           "versions": versions, "plan": plan, "timeout": int(budgets.get("tool_timeout_seconds", 600)),
+           "ai_timeout": int(budgets.get("ai_timeout_seconds", 1800)), "config_sha256": config_sha256,
+           "implementation_sha256": implementation_fingerprint(),
+           "ruleset_sha256s": ruleset_sha256s(config, repo, source),
+           "canonical": True, "verify_after": True}
+    state = load_json(run_dir / "state.json")
+    state["config_sha256"] = config_sha256
+    state["config_source"] = config_source
+    state.pop("attestation_verified", None)
+    notes = []
+    for check_id in check_ids:
+        existing = state["steps"].get(check_id)
+        if existing and step_reusable(existing, ctx):
+            notes.append(f"reused completed step {check_id}")
+            continue
+        tool_name, argv, parser = scanner_command(check_id, ctx)
+        if check_id in commands_config and tool_name == check_id:
+            tool_name = ((commands_config[check_id].get("tool") if isinstance(commands_config[check_id], dict) else None)
+                         or check_id)
+        mapped_tool = CHECK_TO_TOOL.get(check_id)
+        incompatible = (mapped_tool and check_id not in commands_config
+                        and (found["tools"].get(mapped_tool) or {}).get("compatible") is not True)
+        if argv is None or incompatible:
+            if incompatible:
+                reason = f"{mapped_tool} version {versions.get(mapped_tool)} is outside the supported range"
+            elif check_id == "database-security-advisor":
+                reason = "supabase Security Advisor is not enabled by operator config or is blocked for the linked project"
+            elif check_id == "static-source-analysis" and versions.get("semgrep"):
+                reason = "semgrep config path is required in the operator config (semgrep.config)"
+            elif check_id in CHECK_TO_TOOL:
+                reason = f"{mapped_tool} is not installed or not configured"
+            else:
+                reason = f"no adapter or configured command for required check {check_id}"
+            state["steps"][check_id] = unavailable_step(check_id, reason, ctx)
+        else:
+            prefix = executable_prefix(str(argv[0]), config) if str(argv[0]) in TOOL_SPECS else []
+            resolved = [*prefix, *argv[1:]] if prefix and prefix != [str(argv[0])] else list(argv)
+            if parser is None:
+                job_ctx = dict(ctx)
+                job_ctx["source"] = disposable_copy(ctx, check_id.replace("/", "_"))
+                job_ctx["canonical"] = False
+                try:
+                    _argv2, _t2, _p2 = scanner_command(check_id, job_ctx)
+                    prefix2 = executable_prefix(str(resolved[0]), config) if str(resolved[0]) in TOOL_SPECS else []
+                    resolved2 = [*prefix2, *resolved[1:]] if prefix2 and prefix2 != [str(resolved[0])] else list(resolved)
+                    state["steps"][check_id] = execute_scanner(check_id, tool_name, resolved2, parser, job_ctx)
+                finally:
+                    discard_copy(ctx, job_ctx["source"])
+            else:
+                state["steps"][check_id] = execute_scanner(check_id, tool_name, resolved, parser, ctx)
+        write_json(run_dir / "state.json", state)
+    ai_jobs = []
+    providers = config.get("providers") or {}
+    if plan["mode"] != "FAST" or plan["require_independent"]:
+        if ((providers.get("openqodex") or {}).get("enabled", True) and versions.get("openqodex")
+                and (found["tools"].get("openqodex") or {}).get("compatible") is True):
+            ai_jobs.append("openqodex")
+    deepsec_cfg = providers.get("deepsec") or {}
+    if deepsec_cfg.get("enabled"):
+        if args.authorize_deepsec and deepsec_cfg.get("command"):
+            ai_jobs.append("deepsec")
+        else:
+            note = "deepsec not run: requires operator command config and --authorize-deepsec"
+            notes.append(note)
+            state["steps"]["review:deepsec"] = unavailable_step("review:deepsec", note, ctx)
+    reusable_jobs = []
+    for kind in ai_jobs:
+        existing = state["steps"].get(f"review:{kind}")
+        if existing and step_reusable(existing, ctx):
+            notes.append(f"reused completed step review:{kind}")
+        else:
+            reusable_jobs.append(kind)
+    ai_jobs = reusable_jobs
+    max_ai = max(1, int(budgets.get("max_ai_reviews", 2)))
+    if ai_jobs:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(max_ai, len(ai_jobs))) as pool:
+            futures = {pool.submit(run_ai_review, kind, ctx): kind for kind in ai_jobs}
+            for future in concurrent.futures.as_completed(futures):
+                kind = futures[future]
+                state["steps"][f"review:{kind}"] = future.result()
+                write_json(run_dir / "state.json", state)
+    state["notes"] = notes
+    state["preflight"] = found
+    write_json(run_dir / "state.json", state)
+    try:
+        _workspace.verify_workspace(repo, plan, source)
+    except ValueError as error:
+        print(f"review: final workspace integrity check failed: {error}", file=sys.stderr)
+        return 2
+    report, readiness = assemble(run_dir, args.registry)
+    state["last_readiness"] = readiness
+    write_json(run_dir / "state.json", state)
+    summary = {"plan_id": plan["plan_id"], "mode": plan["mode"], "risk": plan["risk"], "verdict": readiness["verdict"],
+               "blockers": readiness["blockers"], "gaps": readiness["gaps"],
+               "report": str(run_dir / "report.json"), "notes": notes,
+               "steps": {key: {"outcome": value["outcome"], "exit_code": value["exit_code"],
+                               "raw_findings": value["raw_count"], "merged_duplicates": value["merged"],
+                               "note": value["status_note"]} for key, value in state["steps"].items()}}
+    say(json.dumps(summary, indent=2))
+    return 0 if readiness["verdict"] == "PASS" else 1

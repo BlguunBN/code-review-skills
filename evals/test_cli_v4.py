@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -133,8 +134,14 @@ class CliV4Tests(unittest.TestCase):
         self.write("README.md", "candidate\n")
         self.run_clean()
         plan = json.loads((self.run_dir / "plan.json").read_text(encoding="utf-8"))
+        artifact = self.run_dir / "raw" / "primary.json"
+        artifact.write_text("{}\n", encoding="utf-8", newline="\n")
         payload = {"snapshot_id": plan["snapshot_id"], "plan_id": plan["plan_id"],
-                   "evidence": "Fixture primary review.", "coverage_paths": plan["paths"]}
+                   "evidence": "Fixture primary review.", "coverage_paths": plan["paths"],
+                   "execution": {"reference": "primary/run-1", "tool": "host", "tool_version": "fixture",
+                                 "outcome": "passed", "exit_code": 0,
+                                 "artifacts": [{"reference": "raw/primary.json",
+                                                "sha256": hashlib.sha256(artifact.read_bytes()).hexdigest()}]}}
         payload_path = self.root / "ingest.json"
         payload_path.write_text(json.dumps(payload), encoding="utf-8", newline="\n")
         ingested = self.cli("ingest-review", "--run-dir", self.run_dir, "--reviewer", "host",
@@ -154,6 +161,16 @@ class CliV4Tests(unittest.TestCase):
 
 
     def test_pre_pr_pending_attestation_then_verified(self):
+        previous_key = os.environ.get("GATE_ATTESTATION_KEY")
+        os.environ["GATE_ATTESTATION_KEY"] = "fixture-key"
+
+        def restore_key():
+            if previous_key is None:
+                os.environ.pop("GATE_ATTESTATION_KEY", None)
+            else:
+                os.environ["GATE_ATTESTATION_KEY"] = previous_key
+
+        self.addCleanup(restore_key)
         self.write("README.md", "candidate\n")
         sha = hashlib.sha256(self.policy.read_bytes()).hexdigest()
         strict_run = self.cli("run", "--repo", self.repo, "--run-dir", self.run_dir,
@@ -208,6 +225,16 @@ class CliV4Tests(unittest.TestCase):
         status = self.cli("status", "--run-dir", self.run_dir, "--json")
         self.assertIn(status.returncode, (0, 1), status.stderr)
         self.assertEqual(json.loads(status.stdout)["readiness"], "incomplete")
+        report_path = self.run_dir / "report.json"
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        report["verdict"] = "PASS"
+        report_path.write_text(json.dumps(report), encoding="utf-8", newline="\n")
+        state["attestation_verified"] = {
+            "report_sha256": hashlib.sha256(report_path.read_bytes()).hexdigest(),
+            "attestation_sha256": "0" * 64}
+        state_path.write_text(json.dumps(state), encoding="utf-8", newline="\n")
+        forged = self.cli("status", "--run-dir", self.run_dir, "--json")
+        self.assertEqual(json.loads(forged.stdout)["readiness"], "consistency_pass")
 
     def test_json_envelopes_match_response_schema(self):
         self.write("README.md", "candidate\n")
@@ -244,6 +271,27 @@ class CliV4Tests(unittest.TestCase):
         allowed = self.cli("run", "--repo", self.repo, "--run-dir", inside,
                            "--profile", self.policy, "--config", self.config_path)
         self.assertIn(allowed.returncode, (0, 1), allowed.stderr)
+
+    def test_strict_refuses_in_repo_config_without_pin(self):
+        self.write("README.md", "candidate\n")
+        local = self.repo / "local-config.json"
+        local.write_text(self.config_path.read_text(encoding="utf-8"), encoding="utf-8", newline="\n")
+        sha = hashlib.sha256(self.policy.read_bytes()).hexdigest()
+        refused = self.cli("run", "--repo", self.repo, "--run-dir", self.run_dir,
+                           "--profile", self.policy, "--policy-sha256", sha,
+                           "--strict", "--config", local)
+        self.assertEqual(refused.returncode, 2, refused.stderr)
+        self.assertIn("pin", refused.stderr)
+        pin = hashlib.sha256(local.read_bytes()).hexdigest()
+        pinned = self.cli("run", "--repo", self.repo, "--run-dir", self.run_dir,
+                          "--profile", self.policy, "--policy-sha256", sha,
+                          "--strict", "--config", local, "--config-sha256", pin)
+        self.assertIn(pinned.returncode, (0, 1), pinned.stderr)
+        wrong = self.cli("run", "--repo", self.repo, "--run-dir", self.run_dir,
+                         "--profile", self.policy, "--policy-sha256", sha,
+                         "--strict", "--config", local, "--config-sha256", "0" * 64)
+        self.assertEqual(wrong.returncode, 2, wrong.stderr)
+        self.assertIn("digest does not match", wrong.stderr)
 
 
 if __name__ == "__main__":

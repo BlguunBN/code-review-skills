@@ -1,0 +1,320 @@
+#!/usr/bin/env python3
+"""Scanner execution extracted from review.py (RG-007): step binding,
+scanner argv construction, disposable copies, step reuse."""
+import concurrent.futures
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path, PurePosixPath
+
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+from review_findings import (
+    PARSERS, SEVERITY_ORDER, STATE_RANK, dedupe, extract_coverage_paths, extract_coverage_records, generic_findings,
+    generic_parse, occurrence_id, load_json, make_finding, map_severity, merge_finding, parse_deepsec, parse_gitleaks,
+    parse_openqodex, parse_osv, parse_semgrep, parse_zizmor, relpath, sha256_file, union_occurrences, write_json,
+)
+import review_workspace as _workspace
+from runners import executable_prefix, run_process
+from store import CHECK_TO_TOOL, TOOL_SPECS, require, say
+class Step:
+    def __init__(self, check_id, tool, version):
+        self.data = {"id": check_id, "tool": tool, "tool_version": version or "unknown", "outcome": "error",
+                     "exit_code": None, "status_note": "", "findings": [], "raw_count": 0, "merged": 0,
+                     "artifacts": [], "seconds": 0.0}
+
+
+def store_step(step, run_dir, raw_files):
+    artifacts = []
+    for path in raw_files:
+        if Path(path).is_file():
+            artifacts.append({"reference": Path(path).relative_to(run_dir).as_posix(), "sha256": sha256_file(path)})
+    step.data["artifacts"] = artifacts
+    return step.data
+
+
+def executable_identity(parts):
+    digest = hashlib.sha256()
+    resolved = []
+    for part in parts or []:
+        candidate = str(part)
+        found = Path(candidate) if Path(candidate).is_file() else shutil.which(candidate)
+        if found and Path(found).is_file():
+            resolved.append(str(Path(found)))
+            digest.update(Path(found).read_bytes())
+        else:
+            resolved.append(candidate)
+            digest.update(candidate.encode())
+    return resolved, digest.hexdigest()
+
+
+def bind_step(step, executable, ctx):
+    plan = ctx.get("plan") or {}
+    step.data["plan_id"] = plan.get("plan_id")
+    step.data["snapshot_id"] = plan.get("snapshot_id")
+    step.data["config_sha256"] = ctx.get("config_sha256")
+    step.data["implementation_sha256"] = ctx.get("implementation_sha256")
+    if isinstance(executable, (list, tuple)):
+        parts = [str(part) for part in executable]
+    else:
+        parts = [str(executable or step.data["tool"])]
+    if len(parts) > 1 and Path(parts[1]).is_file() and Path(parts[1]).suffix.lower() in (".py", ".js", ".sh", ".cmd", ".bat", ".ps1"):
+        parts = parts[:2]
+    else:
+        parts = parts[:1]
+    resolved, identity = executable_identity(parts)
+    step.data["executable_parts"] = resolved
+    step.data["executable_sha256"] = identity
+    bound = {"plan_id": plan.get("plan_id"), "snapshot": plan.get("snapshot"), "tool": step.data["tool"],
+             "tool_version": step.data["tool_version"], "executable_sha256": identity,
+             "config_sha256": step.data["config_sha256"], "implementation_sha256": step.data["implementation_sha256"],
+             "ruleset_sha256": (ctx.get("ruleset_sha256s") or {}).get(step.data["tool"])}
+    step.data["inputs_sha256"] = hashlib.sha256(
+        json.dumps(bound, sort_keys=True, separators=(",", ":"), default=str).encode()).hexdigest()
+    return step
+
+
+def expected_inputs_sha256(step, ctx):
+    plan = ctx.get("plan") or {}
+    fresh_prefix = executable_prefix(step["tool"], ctx.get("config") or {})
+    parts = list(fresh_prefix) if fresh_prefix else (step.get("executable_parts") or [step["tool"]])
+    _resolved, identity = executable_identity(parts)
+    bound = {"plan_id": plan.get("plan_id"), "snapshot": plan.get("snapshot"), "tool": step["tool"],
+             "tool_version": ctx["versions"].get(step["tool"]) or "unknown", "executable_sha256": identity,
+             "config_sha256": ctx.get("config_sha256"), "implementation_sha256": ctx.get("implementation_sha256"),
+             "ruleset_sha256": (ctx.get("ruleset_sha256s") or {}).get(step["tool"])}
+    return identity, hashlib.sha256(
+        json.dumps(bound, sort_keys=True, separators=(",", ":"), default=str).encode()).hexdigest()
+
+
+def execute_scanner(check_id, tool_name, argv, parser, ctx):
+    source = ctx.get("source") or ctx["repo"]
+    out_json = ctx["raw_dir"] / f"{check_id}.json"
+    out_json.unlink(missing_ok=True)
+    argv = [str(a).replace("{raw}", str(out_json)).replace("{repo}", str(source)).replace("{source}", str(source))
+            for a in argv]
+    result = run_process(argv, source, ctx["timeout"])
+    step = Step(check_id, tool_name, ctx["versions"].get(tool_name))
+    bind_step(step, list(argv) if argv else tool_name, ctx)
+    step.data["exit_code"] = result["exit_code"]
+    step.data["seconds"] = result["seconds"]
+    log = ctx["raw_dir"] / f"{check_id}.log"
+    log.write_bytes(result["stdout"] + b"\n--- stderr ---\n" + result["stderr"])
+    if result["error"] == "missing":
+        step.data["status_note"] = f"{tool_name} executable not found"
+        return store_step(step, ctx["run_dir"], [log])
+    if result["error"] == "timeout":
+        step.data["status_note"] = f"{tool_name} timed out after {ctx['timeout']}s"
+        return store_step(step, ctx["run_dir"], [log])
+    if ctx.get("verify_after") and ctx.get("canonical", True) and ctx.get("plan"):
+        try:
+            _workspace.verify_workspace(ctx["repo"], ctx["plan"], source)
+        except ValueError as error:
+            step.data["status_note"] = f"workspace integrity check failed after {tool_name}: {error}"
+            return store_step(step, ctx["run_dir"], [log, out_json])
+    findings = []
+    if parser:
+        data = None
+        candidates = [out_json] if out_json.is_file() else []
+        if not candidates:
+            try:
+                data = json.loads(result["stdout"].decode(errors="replace"))
+            except (ValueError, UnicodeDecodeError):
+                data = None
+        else:
+            try:
+                data = load_json(out_json)
+            except (ValueError, OSError):
+                data = None
+        if data is None:
+            if tool_name == "osv-scanner" and result["exit_code"] == 128:
+                step.data["status_note"] = "osv-scanner found no packages (exit 128)"
+            elif result["exit_code"] not in (0, 1, 11, 12, 13, 14):
+                step.data["status_note"] = f"{tool_name} exited {result['exit_code']} without parseable JSON"
+            else:
+                step.data["status_note"] = f"{tool_name} output was not parseable JSON"
+            return store_step(step, ctx["run_dir"], [log, out_json])
+        try:
+            findings = parser(data, source)
+        except ValueError as error:
+            step.data["status_note"] = f"{tool_name} output failed schema validation: {error}"
+            return store_step(step, ctx["run_dir"], [log, out_json])
+    step.data["raw_count"] = len(findings)
+    step.data["findings"] = dedupe(findings)
+    step.data["merged"] = step.data["raw_count"] - len(step.data["findings"])
+    if parser and tool_name == "semgrep" and result["exit_code"] not in (0, 1):
+        step.data["status_note"] = f"semgrep exited {result['exit_code']}"
+        step.data["findings"] = []
+        return store_step(step, ctx["run_dir"], [log, out_json])
+    if findings:
+        step.data["outcome"] = "findings"
+    elif result["exit_code"] == 0:
+        step.data["outcome"] = "passed"
+    elif parser and tool_name == "gitleaks" and result["exit_code"] == 1:
+        step.data["outcome"] = "error"
+        step.data["status_note"] = "gitleaks exited 1 but its JSON report had no findings"
+    elif parser and tool_name == "zizmor" and result["exit_code"] in (11, 12, 13, 14):
+        step.data["outcome"] = "findings" if findings else "error"
+        if not findings:
+            step.data["status_note"] = "zizmor reported findings by exit code but JSON had none"
+    else:
+        step.data["outcome"] = "failed"
+    if tool_name == "supabase" and step.data.get("outcome") in ("passed", "findings"):
+        hook = ((ctx["config"].get("supabase") or {}).get("schema_identity_command"))
+        if hook:
+            hook_argv = [str(a).replace("{source}", str(source)).replace("{repo}", str(source))
+                         .replace("{raw}", str(out_json)) for a in hook]
+            hook_result = run_process(hook_argv, source, ctx["timeout"])
+            if hook_result["error"] or hook_result["exit_code"] != 0:
+                step.data["outcome"] = "error"
+                step.data["findings"] = []
+                step.data["status_note"] = "supabase schema identity hook failed"
+            else:
+                digest = hashlib.sha256(hook_result["stdout"]).hexdigest()
+                step.data["schema_identity_sha256"] = digest
+                schema_file = ctx["raw_dir"] / f"{check_id}.schema.txt"
+                schema_file.write_bytes(hook_result["stdout"])
+                step.data["schema_artifact"] = schema_file.name
+                expected = str((ctx["config"].get("supabase") or {}).get("expected_schema_sha256") or "")
+                if expected:
+                    step.data["expected_schema_sha256"] = expected
+                    if digest != expected.lower():
+                        step.data["outcome"] = "error"
+                        step.data["findings"] = []
+                        step.data["schema_identity_mismatch"] = True
+                        step.data["status_note"] = ("supabase schema identity does not match the "
+                                                   "operator expected_schema_sha256 pin")
+        else:
+            step.data["schema_identity"] = "unverified"
+            step.data["status_note"] = (step.data.get("status_note") or "") + "; schema identity unverified"
+    artifacts = [log, out_json]
+    schema_path = ctx["raw_dir"] / f"{check_id}.schema.txt"
+    if tool_name == "supabase" and schema_path.is_file():
+        artifacts.append(schema_path)
+    return store_step(step, ctx["run_dir"], artifacts)
+
+
+def scanner_command(check_id, ctx):
+    config, versions = ctx["config"], ctx["versions"]
+    source = ctx.get("source") or ctx["repo"]
+    if check_id in (config.get("commands") or {}):
+        command = config["commands"][check_id]
+        argv = command["argv"] if isinstance(command, dict) else command
+        return check_id, argv, None
+    if check_id == "secret-scan" and versions.get("gitleaks"):
+        raw = ctx["raw_dir"] / "secret-scan.json"
+        scope = ((ctx.get("plan") or {}).get("snapshot") or {}).get("scope")
+        mode = "git" if scope == "committed" else "dir"
+        return "gitleaks", ["gitleaks", mode, str(source), "--report-format", "json",
+                            "--report-path", str(raw), "--redact=100"], parse_gitleaks
+    if check_id == "dependency-scan" and versions.get("osv-scanner"):
+        raw = ctx["raw_dir"] / "dependency-scan.json"
+        return "osv-scanner", ["osv-scanner", "scan", "source", "-r", str(source),
+                               "--format", "json", "--output-file", str(raw)], parse_osv
+    if check_id == "static-source-analysis" and versions.get("semgrep"):
+        conf = ((config.get("semgrep") or {}).get("config") or "")
+        if not conf:
+            return "semgrep", None, parse_semgrep
+        conf_path = Path(conf)
+        if not conf_path.is_absolute():
+            conf_path = Path(source) / conf_path
+        raw = ctx["raw_dir"] / "static-source-analysis.json"
+        return "semgrep", ["semgrep", "scan", "--metrics=off", "--json-output", str(raw),
+                           "--config", str(conf_path), str(source)], parse_semgrep
+    if check_id == "workflow-analysis" and versions.get("zizmor"):
+        workflows = Path(source) / ".github" / "workflows"
+        target = str(workflows if workflows.is_dir() else source)
+        return "zizmor", ["zizmor", target, "--format=json"], parse_zizmor
+    if check_id == "database-lint" and versions.get("supabase"):
+        return "supabase", ["supabase", "db", "lint", "--level", "warning", "--fail-on", "warning"], None
+    if check_id == "database-policy-tests" and versions.get("supabase"):
+        return "supabase", ["supabase", "test", "db"], None
+    if check_id == "database-security-advisor" and versions.get("supabase"):
+        supabase_cfg = config.get("supabase") or {}
+        if not supabase_cfg.get("advisors_enabled"):
+            return "supabase", None, None
+        ref_path = Path(source) / "supabase" / ".temp" / "project-ref"
+        if not ref_path.is_file():
+            ref_path = Path(ctx["repo"]) / "supabase" / ".temp" / "project-ref"
+        linked = ref_path.read_text(encoding="utf-8").strip() if ref_path.is_file() else ""
+        if linked and linked in (supabase_cfg.get("forbidden_project_refs") or []):
+            return "supabase", None, None
+        return "supabase", ["supabase", "db", "advisors", "--type", "security"], None
+    return None, None, None
+
+
+def unavailable_step(check_id, reason, ctx):
+    step = Step(check_id, check_id, None)
+    bind_step(step, check_id, ctx)
+    step.data["status_note"] = reason
+    log = ctx["raw_dir"] / f"{check_id}.log"
+    log.write_text(reason + "\n", encoding="utf-8")
+    return store_step(step, ctx["run_dir"], [log])
+
+
+def step_reusable(step, ctx):
+    if not step or not step.get("artifacts"):
+        return False
+    if step.get("outcome") == "error":
+        return False
+    plan = ctx.get("plan") or {}
+    if step.get("plan_id") != plan.get("plan_id") or step.get("snapshot_id") != plan.get("snapshot_id"):
+        return False
+    run_root = Path(ctx["run_dir"]).resolve()
+    for artifact in step["artifacts"]:
+        path = (run_root / artifact["reference"]).resolve()
+        if run_root not in path.parents:
+            return False
+        if not path.is_file() or sha256_file(path) != artifact["sha256"]:
+            return False
+    parser = PARSERS.get(step.get("tool"))
+    if parser is not None:
+        source = ctx.get("source") or ctx["repo"]
+        try:
+            recomputed = []
+            for artifact in step["artifacts"]:
+                if artifact["reference"].endswith(".json"):
+                    recomputed.extend(parser(load_json(run_root / artifact["reference"]), source))
+        except (ValueError, OSError, KeyError):
+            return False
+        if {item["fingerprint"] for item in dedupe(recomputed)} != {item["fingerprint"] for item in step.get("findings", [])}:
+            return False
+    current_version = ctx["versions"].get(step["tool"]) or "unknown"
+    if step.get("tool_version") != current_version:
+        return False
+    if step.get("config_sha256") != ctx.get("config_sha256"):
+        return False
+    if step.get("implementation_sha256") != ctx.get("implementation_sha256"):
+        return False
+    identity, expected_inputs = expected_inputs_sha256(step, ctx)
+    if step.get("executable_sha256") != identity or step.get("inputs_sha256") != expected_inputs:
+        return False
+    return True
+
+
+def disposable_copy(ctx, name):
+    jobs = (ctx["run_dir"] / "jobs").resolve()
+    jobs.mkdir(parents=True, exist_ok=True)
+    target = jobs / name
+    if target.exists():
+        shutil.rmtree(target)
+    try:
+        shutil.copytree(ctx["source"], target, symlinks=True)
+    except OSError:
+        shutil.rmtree(target, ignore_errors=True)
+        shutil.copytree(ctx["source"], target)
+    return target
+
+
+def discard_copy(ctx, target):
+    jobs = (ctx["run_dir"] / "jobs").resolve()
+    resolved = Path(target).resolve()
+    if jobs in resolved.parents:
+        shutil.rmtree(resolved, ignore_errors=True)

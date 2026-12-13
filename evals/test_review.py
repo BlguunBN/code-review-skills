@@ -132,6 +132,7 @@ class ReviewCliTests(unittest.TestCase):
                                encoding="utf-8")
         self.env = dict(os.environ)
         self.env["FAKE_COUNTER"] = str(self.counter)
+        self.env["GATE_ATTESTATION_KEY"] = "fixture-key"
 
     def git(self, *args):
         return subprocess.check_output(["git", "-C", self.repo, *args], text=True, stderr=subprocess.PIPE)
@@ -210,7 +211,15 @@ class ReviewCliTests(unittest.TestCase):
                            "--state", "refuted", "--reason", "fixture credential")
         self.assertEqual(triaged.returncode, 1, triaged.stderr)
         ingest = self.root / "primary.json"
-        ingest.write_text(json.dumps(self.ingest_payload(evidence="host fixture review")), encoding="utf-8")
+        artifact = self.run_dir / "raw" / "primary.json"
+        artifact.write_text('{"findings": []}\n', encoding="utf-8", newline="\n")
+        ingest.write_text(json.dumps(self.ingest_payload(
+            evidence="host fixture review",
+            execution={"reference": "primary/run-1", "tool": "host", "tool_version": "fixture",
+                       "outcome": "passed", "exit_code": 0,
+                       "artifacts": [{"reference": "raw/primary.json",
+                                      "sha256": hashlib.sha256(artifact.read_bytes()).hexdigest()}]})),
+            encoding="utf-8")
         passed = self.cli("ingest-review", "--run-dir", self.run_dir, "--file", ingest,
                           "--reviewer", "host", "--role", "primary")
         self.assertEqual(passed.returncode, 0, passed.stderr)
@@ -457,6 +466,29 @@ class ReviewCliTests(unittest.TestCase):
         result = self.attest("--accept-unvalidated", "secret-scan/run-1")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("does not apply", result.stderr)
+
+    def test_attester_rejects_empty_accepted_execution(self):
+        self.write("README.md", "candidate\n")
+        self.run_cli()
+        raw = self.run_dir / "raw" / "primary.json"
+        raw.write_text("{}\n", encoding="utf-8")
+        execution = {"reference": "primary/run-1", "tool": "host", "tool_version": "fixture",
+                     "outcome": "passed", "exit_code": 0,
+                     "artifacts": [{"reference": "raw/primary.json",
+                                    "sha256": hashlib.sha256(raw.read_bytes()).hexdigest()}]}
+        payload_path = self.root / "empty-exec.json"
+        payload_path.write_text(json.dumps(self.ingest_payload(execution=execution)), encoding="utf-8")
+        ingested = self.cli("ingest-review", "--run-dir", self.run_dir, "--file", payload_path,
+                            "--reviewer", "host", "--role", "primary")
+        self.assertIn(ingested.returncode, (0, 1), ingested.stderr)
+        report_path = self.run_dir / "report.json"
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        review = next(r for r in report["reviews"] if r["reviewer"] == "host-ingested" or r.get("execution"))
+        review["execution"]["artifacts"] = []
+        report_path.write_text(json.dumps(report), encoding="utf-8")
+        result = self.attest("--accept-unvalidated", "primary/run-1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("no artifacts", result.stderr)
 
     def test_attester_rejects_review_coverage_beyond_artifact_evidence(self):
         self.write("auth/policy.ts", "export const canRead = true\n")
@@ -775,6 +807,60 @@ raise SystemExit(0)
             cwd=self.repo, capture_output=True, text=True)
         self.assertNotEqual(refused.returncode, 0)
         self.assertIn("schema identity", refused.stderr)
+
+    def test_supabase_expected_schema_pin_mismatch_downgrades_step(self):
+        self.policy.write_text(json.dumps({
+            "version": 1, "required_checks": ["database-policy-tests"]}), encoding="utf-8")
+        identity = self.bin / "fake_identity.py"
+        identity.write_text("import sys\nprint('schema-v1')\n", encoding="utf-8", newline="\n")
+        config = self.config()
+        data = json.loads(config.read_text(encoding="utf-8"))
+        data["executables"]["supabase"] = [sys.executable, str(self.bin / "fake_supabase.py")]
+        data["supabase"] = {"schema_identity_command": [sys.executable, str(identity)],
+                            "expected_schema_sha256": "0" * 64}
+        config.write_text(json.dumps(data), encoding="utf-8")
+        self.write("db/schema.sql", "create table t (id int);\n")
+        result = self.run_cli(config=config)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        state = json.loads((self.run_dir / "state.json").read_text(encoding="utf-8"))
+        step = state["steps"]["database-policy-tests"]
+        self.assertEqual(step["outcome"], "error")
+        self.assertTrue(step.get("schema_identity_mismatch"))
+        refused = self.attest("--require-schema-identity",
+                              "--accept-unvalidated", "database-policy-tests/run-1",
+                              "--accept-unvalidated", "database-lint/run-1")
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertTrue("does not match" in refused.stderr or "cannot attest" in refused.stderr,
+                        refused.stderr)
+        data["supabase"]["expected_schema_sha256"] = step["schema_identity_sha256"]
+        config.write_text(json.dumps(data), encoding="utf-8")
+        other = self.root / "run-two"
+        self.run_cli(config=config, run_dir=other)
+        state = json.loads((other / "state.json").read_text(encoding="utf-8"))
+        self.assertEqual(state["steps"]["database-policy-tests"]["outcome"], "passed")
+
+    def test_child_tool_env_is_scrubbed_of_secrets(self):
+        self.policy.write_text(json.dumps({
+            "version": 1, "required_checks": ["secret-scan"]}), encoding="utf-8")
+        dump = self.bin / "envdump.py"
+        lines = ["import json, os", "out = os.environ.get('FAKE_ENV_OUT')",
+                 "open(out, 'w').write(json.dumps(sorted(os.environ))) if out else None",
+                 "print('gitleaks 8.0')"]
+        dump.write_text(chr(10).join(lines) + chr(10), encoding="utf-8", newline="\n")
+        config = self.config()
+        data = json.loads(config.read_text(encoding="utf-8"))
+        data["executables"]["gitleaks"] = [sys.executable, str(dump)]
+        config.write_text(json.dumps(data), encoding="utf-8")
+        out = self.root / "env-keys.json"
+        self.write("README.md", "candidate\n")
+        self.run_cli(config=config, env={"FAKE_ENV_OUT": str(out),
+                                         "REVIEWGATE_TEST_SECRET": "s3cr3t",
+                                         "MY_API_KEY": "s3cr3t"})
+        keys = json.loads(out.read_text(encoding="utf-8"))
+        self.assertNotIn("REVIEWGATE_TEST_SECRET", keys)
+        self.assertNotIn("MY_API_KEY", keys)
+        self.assertIn("PATH", [k.upper() for k in keys])
+        self.assertIn("FAKE_ENV_OUT", keys)
 
     def test_partial_ai_output_preserves_findings_without_coverage(self):
         self.write("auth/policy.ts", "export const canRead = true\n")

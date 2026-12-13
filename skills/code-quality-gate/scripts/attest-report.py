@@ -150,6 +150,8 @@ def main(argv=None):
                     if hashlib.sha256(path.read_bytes()).hexdigest() != artifact["sha256"]:
                         fail(f"{reference} artifact {artifact['reference']} hash mismatch")
                 if execution.get("outcome") == "error":
+                    if not execution.get("artifacts"):
+                        fail(f"{reference} has no artifacts to bind its execution")
                     if entry.get("finding_refs"):
                         fail(f"{reference} error-outcome execution carries finding references")
                     print(f"attest: NOTE {reference} attested as a failed execution without inventory "
@@ -225,6 +227,12 @@ def main(argv=None):
                         if reported_pairs and not reported_pairs <= evidence_pairs:
                             fail(f"{reference} reported boundary coverage exceeds coverage records in tool evidence")
             elif reference in accepted:
+                if not execution.get("artifacts"):
+                    fail(f"{reference} has no artifacts; an empty accepted execution cannot attest")
+                if not tool or not execution.get("tool_version"):
+                    fail(f"{reference} accepted execution lacks tool identity (tool/tool_version)")
+                if execution.get("outcome") not in ("passed", "findings", "failed"):
+                    fail(f"{reference} accepted execution outcome {execution.get('outcome')} cannot attest")
                 for artifact in execution.get("artifacts", []):
                     path = confined_artifact(run_dir, artifact["reference"])
                     if not path.is_file():
@@ -238,7 +246,7 @@ def main(argv=None):
                      f"only on operator trust, or provide a parser for it")
             verified.append(reference)
 
-    if args.require_explicit_config:
+    if args.require_explicit_config or plan.get("strict"):
         state = json.loads((run_dir / "state.json").read_text(encoding="utf-8"))
         if state.get("config_source") != "explicit" and not args.allow_candidate_config:
             fail("run was not produced with an explicit operator --config; "
@@ -254,6 +262,9 @@ def main(argv=None):
             if check_id.startswith("database-policy-tests"):
                 found_policy_execution = True
                 step = steps.get(check_id) or {}
+                if step.get("schema_identity_mismatch"):
+                    fail(f"{execution.get('reference')} schema identity does not match the "
+                         f"operator expected_schema_sha256 pin")
                 identity = step.get("schema_identity_sha256") or ""
                 if not (len(identity) == 64 and all(c in "0123456789abcdef" for c in identity)):
                     fail(f"{execution.get('reference')} has no verified schema identity; "
@@ -294,7 +305,7 @@ def main(argv=None):
     if args.registry:
         registry_bytes = Path(args.registry).read_bytes()
         attestation["registry_sha256"] = hashlib.sha256(registry_bytes).hexdigest()
-    if args.require_provenance:
+    if args.require_provenance or plan.get("strict"):
         import os
         key = os.environ.get(args.provenance_key_env, "")
         if not key:

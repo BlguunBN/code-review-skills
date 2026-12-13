@@ -2,9 +2,14 @@
 
 Resolves the code-quality-gate scripts directory and delegates to review.py.
 Resolution order:
-1. REVIEWGATE_SCRIPTS environment variable.
-2. <checkout>/skills/code-quality-gate/scripts (editable install or checkout).
-3. Sibling scripts/ directory next to this file (copied layout).
+1. REVIEWGATE_SCRIPTS environment variable (trusted operator input only;
+   loaded unverified, so never set it from untrusted sources). Warns on
+   stderr when used, and is ignored when argv contains --strict.
+2. Installed share/ assets under sys.prefix (wheel install). An installed
+   copy wins over any checkout copy next to this file.
+3. <checkout>/skills/code-quality-gate/scripts next to this file (editable
+   install or plain checkout).
+4. Sibling scripts/ directory next to this file (copied layout).
 """
 import importlib.util
 import os
@@ -12,25 +17,30 @@ import sys
 from pathlib import Path
 
 
-def _scripts_dir():
+def _scripts_dir(argv=None):
+    if argv is None:
+        argv = sys.argv[1:]
     override = os.environ.get("REVIEWGATE_SCRIPTS")
     if override:
-        return Path(override)
+        if "--strict" in argv:
+            print("reviewgate: REVIEWGATE_SCRIPTS ignored in strict mode (trusted input only)",
+                  file=sys.stderr)
+        else:
+            print("reviewgate: using REVIEWGATE_SCRIPTS override (trusted input, loaded unverified)",
+                  file=sys.stderr)
+            return Path(override).expanduser()
     here = Path(__file__).resolve().parent
-    checkout = here / "skills" / "code-quality-gate" / "scripts"
-    if (checkout / "review.py").is_file():
-        return checkout
-    assets = here / "reviewgate_assets" / "skills" / "code-quality-gate" / "scripts"
-    if (assets / "review.py").is_file():
-        return assets
     installed = Path(sys.prefix) / "share" / "reviewgate" / "skills" / "code-quality-gate" / "scripts"
     if (installed / "review.py").is_file():
         return installed
+    checkout = here / "skills" / "code-quality-gate" / "scripts"
+    if (checkout / "review.py").is_file():
+        return checkout
     return here / "scripts"
 
 
 def main(argv=None):
-    scripts = _scripts_dir()
+    scripts = _scripts_dir(argv)
     target = scripts / "review.py"
     if not target.is_file():
         print(f"reviewgate: review.py not found under {scripts}; set REVIEWGATE_SCRIPTS", file=sys.stderr)
