@@ -65,9 +65,11 @@
       "required": ["path", "status", "evidence", "boundaries"],
       "properties": {
         "path": {"$ref": "#/$defs/text"},
-        "status": {"enum": ["reviewed", "omitted"]},
+        "status": {"enum": ["reviewed", "omitted", "incomplete"]},
         "evidence": {"$ref": "#/$defs/text"},
-        "boundaries": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/text"}}
+        "boundaries": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/text"}},
+        "omitted_boundaries": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/text"}},
+        "incomplete_boundaries": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/text"}}
       }
     },
     "finding": {
@@ -96,7 +98,10 @@
       "required": ["line", "source"],
       "properties": {
         "line": {"type": "integer", "minimum": 1},
-        "source": {"$ref": "#/$defs/text"}
+        "source": {"$ref": "#/$defs/text"},
+        "native_id": {"$ref": "#/$defs/text"},
+        "id": {"$ref": "#/$defs/hash"},
+        "state": {"type": "string", "enum": ["confirmed", "refuted", "unverified", "resolved"]}
       }
     }
   }

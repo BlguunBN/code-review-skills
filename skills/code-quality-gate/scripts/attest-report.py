@@ -56,7 +56,8 @@ def inventory_for(tool, raw_bytes, repo):
 
 
 def occurrence_set(finding):
-    return {(item.get("line"), item.get("source")) for item in finding.get("occurrences", [])}
+    return {(item.get("line"), item.get("source"), item.get("native_id") or "")
+            for item in finding.get("occurrences", [])}
 
 
 def main(argv=None):
@@ -77,6 +78,10 @@ def main(argv=None):
                         help="add provenance_hmac using the key from --provenance-key-env")
     parser.add_argument("--provenance-key-env", default="GATE_ATTESTATION_KEY",
                         help="environment variable holding the provenance HMAC key")
+    parser.add_argument("--trusted-reviewers",
+                        help="JSON file mapping reviewer identity to required execution tool")
+    parser.add_argument("--override-log",
+                        help="append-only JSONL audit log for operator overrides")
     args = parser.parse_args(argv)
 
     run_dir = Path(args.run_dir).resolve()
@@ -99,10 +104,21 @@ def main(argv=None):
     findings = {item["fingerprint"]: item for item in report.get("findings", [])}
     accepted = set(args.accept_unvalidated)
     accept_state = set(args.accept_state)
+    trusted_reviewers = None
+    if args.trusted_reviewers:
+        trusted_reviewers = json.loads(Path(args.trusted_reviewers).read_text(encoding="utf-8"))
+        if not isinstance(trusted_reviewers, dict):
+            fail("--trusted-reviewers file must be a JSON object mapping reviewer to tool")
     verified = []
     for section in ("checks", "reviews"):
         for entry in report.get(section, []):
             execution = entry.get("execution")
+            if section == "reviews" and trusted_reviewers is not None:
+                reviewer = entry.get("reviewer")
+                if reviewer not in trusted_reviewers:
+                    fail(f"reviewer {reviewer} is not in the trusted reviewer map")
+                if not execution or execution.get("tool") != trusted_reviewers[reviewer]:
+                    fail(f"reviewer {reviewer} execution tool does not match the trusted reviewer map")
             if not execution:
                 continue
             reference = execution["reference"]
@@ -167,6 +183,16 @@ def main(argv=None):
                         reported_paths = {item.get("path") for item in entry.get("coverage", [])}
                         if not reported_paths <= evidence_paths:
                             fail(f"{reference} reported coverage exceeds paths present in tool evidence")
+                        evidence_pairs = set()
+                        for data in raw_datas:
+                            for record in review.extract_coverage_records(data, repo):
+                                if record["status"] == "reviewed":
+                                    evidence_pairs.add((record["boundary"], record["path"]))
+                        reported_pairs = {(boundary, item.get("path"))
+                                          for item in entry.get("coverage", [])
+                                          for boundary in item.get("boundaries", [])}
+                        if reported_pairs and not reported_pairs <= evidence_pairs:
+                            fail(f"{reference} reported boundary coverage exceeds coverage records in tool evidence")
             elif reference in accepted:
                 for artifact in execution.get("artifacts", []):
                     path = confined_artifact(run_dir, artifact["reference"])
@@ -180,6 +206,17 @@ def main(argv=None):
                 fail(f"{reference} uses unvalidated tool {tool}; pass --accept-unvalidated {reference} "
                      f"only on operator trust, or provide a parser for it")
             verified.append(reference)
+
+    if args.override_log:
+        log_path = Path(args.override_log)
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        report_sha = hashlib.sha256(report_bytes).hexdigest()
+        records = ([{"kind": "accept_unvalidated", "reference": ref} for ref in sorted(accepted & set(verified))]
+                   + [{"kind": "accept_state", "fingerprint": fp} for fp in sorted(accept_state & set(findings))])
+        with log_path.open("a", encoding="utf-8") as handle:
+            for record in records:
+                handle.write(json.dumps({**record, "issuer": args.issuer, "plan_id": plan["plan_id"],
+                                         "report_sha256": report_sha}, sort_keys=True) + "\n")
 
     attestation = {"version": 1, "issuer": args.issuer, "plan_id": plan["plan_id"],
                    "report_sha256": hashlib.sha256(report_bytes).hexdigest(),

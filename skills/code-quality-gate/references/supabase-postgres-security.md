@@ -86,3 +86,13 @@ ROLLBACK;
 
 Treat a missing RLS policy, an unrestrained privileged function, or a
 cross-tenant test regression as blocking until disproven with evidence.
+
+Database snapshot identity for evidence. The review CLI binds database
+steps to the exact candidate schema by hashing the sorted
+`supabase/migrations/` file names and contents, `supabase/config.toml`,
+and the linked project reference into the step inputs. Editing any
+migration after planning changes the binding and invalidates reuse of
+earlier database evidence. Run authorization tests only against an
+isolated local database built from that migration set. Never attribute
+a lint, advisor, or pgTAP result to a candidate whose migration digest
+differs from the planned snapshot.

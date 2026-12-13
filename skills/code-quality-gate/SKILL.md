@@ -16,12 +16,15 @@ Match review effort to the affected behavior and risk. Default to STANDARD and e
 
 ## Inspect and verify
 
+- Map natural requests to modes without asking the user to name scripts. Review my changes means STANDARD on the current scope. Deep security review means DEEP. Find and fix means review first, then authorized remediation within two cycles. PR readiness means strict pre-PR verification. Audit a subsystem means ARCHITECTURE.
+- Boundary coverage must come from explicit reviewer records with reviewed, omitted, or incomplete states. Reviewing a file never proves every boundary on that file was investigated.
+
 - Use the current diff for work in progress and the actual PR target or explicit comparison base for branch review. A requested PR readiness decision also uses the [review protocol](references/review-protocol.md).
 - Check a potential finding against the changed code, affected behavior, and baseline before reporting it. Distinguish regressions from pre-existing failures and debt.
 - For cleanup, look for redundant comments, wrappers, unnecessary defensive branches, and unsafe casts on changed lines. Preserve behavior, tests, validation, access checks, and meaningful error handling.
 - Run the repository's configured checks before model review. Use Oxlint where configured. Lint migrations and new tooling require a separate request.
 - Classify changed surfaces using [risk classification and tool routing](references/tool-routing.md). For a pre-PR readiness decision, use [strict verification](references/pre-pr-gate.md) with a pinned trusted policy and externally authenticated run evidence. Use consistency-only checks during drafting. Report failed optional checks and verify their material findings. Missing required evidence or stale results block readiness.
-- For an executable run, use the unified CLI in `scripts/review.py` (`run`, `triage`, `ingest-review`, `assemble`, `verify`). It discovers scanners, preserves raw outputs, runs every tool inside an immutable per-plan workspace, and delegates verdict checks to `scripts/verify-report.py`. The operator-run producer in `scripts/attest-report.py` creates strict attestations, validates every execution inventory fail-closed, and must stay outside implementation-agent control. For Supabase or PostgreSQL changes, also read the [Supabase/PostgreSQL security reference](references/supabase-postgres-security.md). See [the V3 plan](../../docs/V3-PLAN.md) for architecture and migration notes.
+- For an executable run, use the unified CLI in `scripts/review.py` (`run`, `triage`, `ingest-review`, `assemble`, `verify`) or the `reviewgate` wrapper (`doctor`, `init`, `status`, `review`, `pre-pr`, `audit`, `resume`, `findings`, `report`). It discovers scanners, preserves raw outputs, runs every tool inside a verified per-plan workspace, and delegates verdict checks to `scripts/verify-report.py`. The operator-run producer in `scripts/attest-report.py` creates strict attestations, validates every execution inventory fail-closed, and must stay outside implementation-agent control. For Supabase or PostgreSQL changes, also read the [Supabase/PostgreSQL security reference](references/supabase-postgres-security.md). See [the V4 plan](../../docs/V4-PLAN.md) and [security model](../../docs/SECURITY-MODEL.md) for architecture and migration notes.
 
 ## Independent review
 

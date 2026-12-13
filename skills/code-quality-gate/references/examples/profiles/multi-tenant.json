@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "required_checks": ["secret-scan", "dependency-scan", "database-policy-tests", "authorization-tests"],
+  "surface_checks": {
+    "authorization": ["authorization-tests"],
+    "tenant": ["authorization-tests"],
+    "database": ["database-lint", "database-policy-tests"],
+    "private-data": ["data-handling-tests"],
+    "secrets": ["secret-scan"],
+    "supply-chain": ["dependency-scan"],
+    "ci": ["workflow-analysis"]
+  },
+  "require_registry": true
+}

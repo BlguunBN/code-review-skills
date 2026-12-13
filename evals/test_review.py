@@ -28,6 +28,9 @@ if os.environ.get("FAKE_GITLEAKS_MODE") == "badjson":
     open(out, "w").write("not json"); raise SystemExit(2)
 if os.environ.get("FAKE_GITLEAKS_MODE") == "clean":
     json.dump([], open(out, "w")); raise SystemExit(0)
+if os.environ.get("FAKE_GITLEAKS_MODE") == "mutate":
+    open("pwned.txt", "w").write("mutated")
+    json.dump([], open(out, "w")); raise SystemExit(0)
 data = [
     {"RuleID": "fake-secret", "File": "config/secret.txt", "StartLine": 3, "Description": "Fake secret"},
     {"RuleID": "fake-secret", "File": "config/secret.txt", "StartLine": 9, "Description": "Fake secret"},
@@ -61,8 +64,17 @@ if counter:
     open(counter, "a").write("openqodex\\n")
 out = args[args.index("--output") + 1]
 payload = {"findings": []}
-if os.environ.get("FAKE_OQ_MODE") == "coverage":
+mode = os.environ.get("FAKE_OQ_MODE")
+if mode in ("coverage", "mutate", "records_omitted", "records_reviewed"):
     payload["coverage_paths"] = ["auth/policy.ts"]
+if mode == "mutate":
+    open("pwned-oq.txt", "w").write("mutated")
+if mode == "records_omitted":
+    payload["coverage_records"] = [
+        {"path": "auth/policy.ts", "boundary": "authorization", "status": "omitted"}]
+if mode == "records_reviewed":
+    payload["coverage_records"] = [
+        {"path": "auth/policy.ts", "boundary": "authorization", "status": "reviewed"}]
 json.dump(payload, open(out, "w"))
 raise SystemExit(0)
 """
@@ -183,8 +195,9 @@ class ReviewCliTests(unittest.TestCase):
         self.assertEqual(secret["execution"]["outcome"], "findings")
         self.assertEqual(secret["execution"]["exit_code"], 1)
         self.assertEqual(report["findings"][0]["state"], "unverified")
-        self.assertEqual(report["findings"][0]["occurrences"],
-                         [{"line": 3, "source": "gitleaks"}, {"line": 9, "source": "gitleaks"}])
+        self.assertEqual({(o["line"], o["source"]) for o in report["findings"][0]["occurrences"]},
+                         {(3, "gitleaks"), (9, "gitleaks")})
+        self.assertTrue(all(o.get("id") and o.get("native_id") for o in report["findings"][0]["occurrences"]))
 
     def test_triage_refuted_and_ingested_primary_passes_and_resumes(self):
         self.write("README.md", "candidate\n")
@@ -597,6 +610,105 @@ raise SystemExit(0)
         (workspace / "README.md").write_text("tampered after materialize\n", encoding="utf-8", newline="\n")
         with self.assertRaises(ValueError):
             module.verify_workspace(self.repo, plan, workspace)
+
+    def test_source_modifying_scanner_cannot_pass(self):
+        self.write("README.md", "candidate\n")
+        result = self.run_cli(env={"FAKE_GITLEAKS_MODE": "mutate"})
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("workspace", result.stderr)
+
+    def test_source_modifying_reviewer_runs_in_disposable_copy(self):
+        self.write("auth/policy.ts", "export const canRead = true\n")
+        result = self.run_cli(env={"FAKE_OQ_MODE": "mutate", "FAKE_GITLEAKS_MODE": "clean"})
+        self.assertIn(result.returncode, (0, 1), result.stderr)
+        self.assertFalse((self.run_dir / "workspace" / "pwned-oq.txt").exists())
+        steps = json.loads(result.stdout)["steps"]
+        self.assertIn("review:openqodex", steps)
+        self.assertNotEqual(steps["review:openqodex"]["outcome"], "error")
+
+    def test_omitted_boundary_record_blocks_independent_credit(self):
+        self.write("auth/policy.ts", "export const canRead = true\n")
+        result = self.run_cli(env={"FAKE_OQ_MODE": "records_omitted", "FAKE_GITLEAKS_MODE": "clean"})
+        self.assertEqual(result.returncode, 1, result.stderr)
+        report = self.report()
+        self.assertEqual(report["verdict"], "INCOMPLETE")
+        review = next(r for r in report["reviews"] if r["reviewer"] == "openqodex")
+        entry = next(c for c in review["coverage"] if c["path"] == "auth/policy.ts")
+        self.assertIn("authorization", entry.get("omitted_boundaries", []))
+        self.assertNotIn("authorization", entry["boundaries"])
+
+    def test_reviewed_boundary_records_are_credited(self):
+        self.write("auth/policy.ts", "export const canRead = true\n")
+        self.run_cli(env={"FAKE_OQ_MODE": "records_reviewed", "FAKE_GITLEAKS_MODE": "clean"})
+        review = next(r for r in self.report()["reviews"] if r["reviewer"] == "openqodex")
+        entry = next(c for c in review["coverage"] if c["path"] == "auth/policy.ts")
+        self.assertIn("authorization", entry["boundaries"])
+
+    def test_occurrence_triage_is_independent(self):
+        self.write("README.md", "candidate\n")
+        self.run_cli()
+        finding = next(f for f in self.report()["findings"] if f["rule"] == "gitleaks:fake-secret")
+        result = self.cli("triage", "--run-dir", self.run_dir, "--fingerprint", finding["fingerprint"],
+                          "--occurrence", "gitleaks:3", "--state", "refuted",
+                          "--reason", "Fixture occurrence refuted.")
+        self.assertIn(result.returncode, (0, 1), result.stderr)
+        after = next(f for f in self.report()["findings"] if f["fingerprint"] == finding["fingerprint"])
+        by_line = {o["line"]: o for o in after["occurrences"]}
+        self.assertEqual(by_line[3].get("state"), "refuted")
+        self.assertNotEqual(by_line[9].get("state"), "refuted")
+        self.assertNotEqual(self.report()["verdict"], "PASS")
+
+    def test_attester_trusted_reviewers_and_override_log(self):
+        self.write("README.md", "candidate\n")
+        self.run_cli()
+        raw = self.run_dir / "raw" / "primary.json"
+        raw.write_text(json.dumps({"findings": []}), encoding="utf-8", newline="\n")
+        payload = self.ingest_payload(evidence="Fixture primary review.",
+                                      execution={"reference": "primary/run-1", "tool": "host",
+                                                 "tool_version": "fixture",
+                                                 "outcome": "passed", "exit_code": 0,
+                                                 "artifacts": [{"reference": "raw/primary.json",
+                                                                "sha256": hashlib.sha256(raw.read_bytes()).hexdigest()}]})
+        payload_path = self.root / "ingest-payload.json"
+        payload_path.write_text(json.dumps(payload), encoding="utf-8", newline="\n")
+        ingested = self.cli("ingest-review", "--run-dir", self.run_dir, "--reviewer", "host",
+                            "--role", "primary", "--file", str(payload_path))
+        self.assertIn(ingested.returncode, (0, 1), ingested.stderr)
+        report_path = self.run_dir / "report.json"
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        finding = next(f for f in report["findings"] if f["rule"] == "gitleaks:fake-secret")
+        finding["state"] = "refuted"
+        finding["blocking"] = False
+        report_path.write_text(json.dumps(report), encoding="utf-8", newline="\n")
+        trusted = self.root / "trusted-reviewers.json"
+        trusted.write_text(json.dumps({"host-ingested": "host"}), encoding="utf-8", newline="\n")
+        log = self.root / "override-log.jsonl"
+        result = self.attest("--accept-state", finding["fingerprint"],
+                             "--accept-unvalidated", "primary/run-1",
+                             "--trusted-reviewers", str(trusted),
+                             "--override-log", str(log))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("accept_state", log.read_text(encoding="utf-8"))
+        trusted.write_text("{}", encoding="utf-8", newline="\n")
+        refused = self.attest("--accept-state", finding["fingerprint"],
+                              "--accept-unvalidated", "primary/run-1",
+                              "--trusted-reviewers", str(trusted))
+        self.assertEqual(refused.returncode, 2)
+        self.assertIn("trusted", refused.stderr)
+
+    def test_supabase_migration_digest_binds_ruleset(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("review_under_test", REVIEW)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        source = self.root / "source"
+        (source / "supabase" / "migrations").mkdir(parents=True)
+        migration = source / "supabase" / "migrations" / "001.sql"
+        migration.write_text("select 1;\n", encoding="utf-8", newline="\n")
+        before = module.ruleset_sha256s({}, self.repo, source)
+        migration.write_text("select 2;\n", encoding="utf-8", newline="\n")
+        after = module.ruleset_sha256s({}, self.repo, source)
+        self.assertNotEqual(before.get("supabase"), after.get("supabase"))
 
 
 if __name__ == "__main__":

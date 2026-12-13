@@ -43,6 +43,31 @@ Scanner adapters exist for Gitleaks, OSV-Scanner, Semgrep, Zizmor, and Supabase 
 
 For a strict verdict, an operator outside the implementation agent runs [`scripts/attest-report.py`](skills/code-quality-gate/scripts/attest-report.py) on the report and run directory, then verification consumes the attestation. See [the V3 plan](docs/V3-PLAN.md) and [migration notes](docs/MIGRATION-V2.1-V3.md). Supabase and PostgreSQL changes follow the [security reference](skills/code-quality-gate/references/supabase-postgres-security.md).
 
+## V4 agent-native CLI
+
+Install the `reviewgate` command from the checkout. Editable install keeps the skill scripts reachable.
+
+```powershell
+pip install -e .
+reviewgate doctor
+reviewgate init
+reviewgate review --mode standard
+reviewgate pre-pr --strict
+reviewgate verify --run-dir .review-gate/run1
+```
+
+Direct Python invocation stays available as a fallback. Add `--json` to any command for a stable machine envelope with verdict, missing checks, coverage gaps, and next actions. Stdout carries only the envelope. Diagnostics go to stderr.
+
+`doctor` never installs software. `init` writes a proposed config only when none exists. Mark a config trusted only after an operator reviews it. Keep the trusted policy outside candidate control for strict mode.
+
+Troubleshooting starts with `reviewgate doctor`. Missing scanners produce explicit INCOMPLETE results instead of silent passes. See the [security model](docs/SECURITY-MODEL.md), [host compatibility](docs/AGENT-HOSTS.md), and [V4 migration notes](docs/MIGRATION-V3.1-V4.md).
+
+Example AGENTS.md snippet for application repositories:
+
+```markdown
+Before opening a normal pull request, invoke the code-quality-gate skill and run the strict pre-PR check. Report INCOMPLETE honestly when evidence is missing. Never claim PASS without trusted attestation.
+```
+
 ## Verify and evaluate
 
 Run `python -m unittest discover -s evals -v` for the regression tests. The [GitHub Actions workflow](.github/workflows/regressions.yml) runs the same suite on Python 3.11 on Windows and Ubuntu. See the [benchmark](evals/benchmark.md) for the multi-file Git cases, scoring, measured token use, and timing.

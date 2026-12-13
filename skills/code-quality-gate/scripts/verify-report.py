@@ -223,10 +223,16 @@ def validate_finding(item):
         require(isinstance(occurrences, list), "invalid finding occurrences")
         seen = set()
         for occurrence in occurrences:
-            keys(occurrence, ("line", "source"), "finding occurrence")
+            keys(occurrence, ("line", "source"), "finding occurrence", ("native_id", "id", "state"))
             require(type(occurrence["line"]) is int and occurrence["line"] > 0, "invalid finding occurrence line")
             require(nonempty(occurrence["source"]), "invalid finding occurrence source")
-            marker = (occurrence["line"], occurrence["source"])
+            if "native_id" in occurrence:
+                require(nonempty(occurrence["native_id"]), "invalid finding occurrence native_id")
+            if "id" in occurrence:
+                require(is_digest(occurrence["id"]), "invalid finding occurrence id")
+            if "state" in occurrence:
+                require(occurrence["state"] in ("confirmed", "refuted", "unverified", "resolved"), "invalid finding occurrence state")
+            marker = (occurrence["line"], occurrence["source"], occurrence.get("native_id") or "")
             require(marker not in seen, "duplicate finding occurrence")
             seen.add(marker)
 
@@ -297,10 +303,24 @@ def validate_evidence(item, name, plan):
 
 
 def validate_coverage(item):
-    keys(item, ("path", "status", "evidence", "boundaries"), "coverage")
-    require(relative_path(item["path"]) and nonempty(item["evidence"]), "invalid coverage path or evidence")
-    require(item["status"] in ("reviewed", "omitted"), "invalid coverage status")
+    keys(item, ("path", "status", "evidence", "boundaries"), "coverage", ("omitted_boundaries", "incomplete_boundaries"))
+    require(relative_path(item["path"]), "invalid coverage path")
+    require(item["status"] in ("reviewed", "omitted", "incomplete"), "invalid coverage status")
+    require(isinstance(item["evidence"], str), "invalid coverage evidence")
+    if item["status"] == "reviewed":
+        require(nonempty(item["evidence"]), "reviewed coverage requires evidence")
     strings(item["boundaries"], "coverage boundaries")
+    omitted = strings(item.get("omitted_boundaries", []), "coverage omitted boundaries")
+    incomplete = strings(item.get("incomplete_boundaries", []), "coverage incomplete boundaries")
+    require(not (set(item["boundaries"]) & set(omitted) | set(item["boundaries"]) & set(incomplete)
+                 | set(omitted) & set(incomplete)), "coverage boundary states overlap")
+
+
+def effective_states(issue):
+    occurrences = issue.get("occurrences") or []
+    if any("state" in occurrence for occurrence in occurrences):
+        return [occurrence.get("state") or issue["state"] for occurrence in occurrences]
+    return [issue["state"]]
 
 
 def inspect_report(report, plan):
@@ -388,9 +408,10 @@ def readiness(plan, report, registry):
     for identifier, issue in findings.items():
         if not (blocking(issue) or open_blocker(registry.get(identifier))):
             continue
-        if issue["state"] == "confirmed":
+        states = effective_states(issue)
+        if "confirmed" in states:
             blockers.append(f"blocking finding: {issue['title']}")
-        elif issue["state"] == "unverified":
+        elif "unverified" in states:
             gaps.append(f"unverified blocking finding: {issue['title']}")
     severity_rank = {name: rank for rank, name in enumerate(("info", "low", "medium", "high", "critical"))}
     for identifier, issue in registry.items():
@@ -399,9 +420,11 @@ def readiness(plan, report, registry):
         reported = findings.get(identifier)
         if reported is None:
             gaps.append(f"open registry finding omitted: {issue['title']}")
-        elif reported["state"] == "resolved":
+        elif all(state == "resolved" for state in effective_states(reported)):
             continue
-        elif not open_blocker(reported):
+        elif all(state == "refuted" for state in effective_states(reported)):
+            gaps.append(f"open registry finding downgraded in report: {issue['title']}")
+        elif not open_blocker(reported) and "confirmed" not in effective_states(reported):
             gaps.append(f"open registry finding downgraded in report: {issue['title']}")
         elif severity_rank[reported["severity"]] < severity_rank[issue["severity"]]:
             gaps.append(f"open registry finding severity lowered in report: {issue['title']}")

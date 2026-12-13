@@ -34,7 +34,7 @@ import review_findings as _findings
 import review_workspace as _workspace
 
 from review_findings import (  # noqa: E402,F401  re-exported for attest-report.py
-    PARSERS, SEVERITY_ORDER, STATE_RANK, dedupe, extract_coverage_paths, generic_findings,
+    PARSERS, SEVERITY_ORDER, STATE_RANK, dedupe, extract_coverage_paths, extract_coverage_records, generic_findings, occurrence_id,
     load_json, make_finding, map_severity, merge_finding, parse_deepsec, parse_gitleaks,
     parse_openqodex, parse_osv, parse_semgrep, parse_zizmor, relpath, sha256_file, union_occurrences, write_json,
 )
@@ -83,18 +83,57 @@ def implementation_fingerprint():
     return digest.hexdigest()
 
 
+QUIET = False
+
+
+def say(text=""):
+    if not QUIET:
+        print(text)
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def _kill_group(process):
+    try:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"], capture_output=True)
+        else:
+            import signal
+            os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+    except OSError:
+        try:
+            process.kill()
+        except OSError:
+            pass
+
+
 def run_process(argv, cwd, timeout, env=None):
     started = time.monotonic()
+    kwargs = {"cwd": str(cwd), "stdout": subprocess.PIPE, "stderr": subprocess.PIPE, "env": env}
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    else:
+        kwargs["start_new_session"] = True
     try:
-        result = subprocess.run(argv, cwd=str(cwd), capture_output=True, timeout=timeout, env=env)
-        return {"exit_code": result.returncode, "stdout": result.stdout, "stderr": result.stderr,
+        process = subprocess.Popen(argv, **kwargs)
+    except (FileNotFoundError, PermissionError, OSError) as error:
+        return {"exit_code": None, "stdout": b"", "stderr": str(error).encode(),
+                "seconds": round(time.monotonic() - started, 3), "error": "missing"}
+    try:
+        stdout, stderr = process.communicate(timeout=timeout)
+        return {"exit_code": process.returncode, "stdout": stdout, "stderr": stderr,
                 "seconds": round(time.monotonic() - started, 3), "error": None}
-    except FileNotFoundError as error:
-        return {"exit_code": None, "stdout": b"", "stderr": str(error).encode(), "seconds": 0.0, "error": "missing"}
     except subprocess.TimeoutExpired as error:
-        return {"exit_code": None, "stdout": error.stdout or b"", "stderr": b"timeout",
+        _kill_group(process)
+        try:
+            stdout, stderr = process.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            stdout, stderr = error.stdout or b"", b"timeout"
+        return {"exit_code": None, "stdout": stdout or b"", "stderr": stderr or b"timeout",
                 "seconds": round(time.monotonic() - started, 3), "error": "timeout"}
-
 
 def executable_prefix(name, config):
     override = (config.get("executables") or {}).get(name)
@@ -274,6 +313,12 @@ def execute_scanner(check_id, tool_name, argv, parser, ctx):
     if result["error"] == "timeout":
         step.data["status_note"] = f"{tool_name} timed out after {ctx['timeout']}s"
         return store_step(step, ctx["run_dir"], [log])
+    if ctx.get("verify_after") and ctx.get("canonical", True) and ctx.get("plan"):
+        try:
+            _workspace.verify_workspace(ctx["repo"], ctx["plan"], source)
+        except ValueError as error:
+            step.data["status_note"] = f"workspace integrity check failed after {tool_name}: {error}"
+            return store_step(step, ctx["run_dir"], [log, out_json])
     findings = []
     if parser:
         data = None
@@ -422,7 +467,48 @@ def step_reusable(step, ctx):
     return True
 
 
+def disposable_copy(ctx, name):
+    jobs = (ctx["run_dir"] / "jobs").resolve()
+    jobs.mkdir(parents=True, exist_ok=True)
+    target = jobs / name
+    if target.exists():
+        shutil.rmtree(target)
+    try:
+        shutil.copytree(ctx["source"], target, symlinks=True)
+    except OSError:
+        shutil.rmtree(target, ignore_errors=True)
+        shutil.copytree(ctx["source"], target)
+    return target
+
+
+def discard_copy(ctx, target):
+    jobs = (ctx["run_dir"] / "jobs").resolve()
+    resolved = Path(target).resolve()
+    if jobs in resolved.parents:
+        shutil.rmtree(resolved, ignore_errors=True)
+
+
 def run_ai_review(kind, ctx):
+    job_source = None
+    try:
+        job_source = disposable_copy(ctx, f"review-{kind}")
+        _workspace.verify_workspace(ctx["repo"], ctx["plan"], job_source)
+        job_ctx = dict(ctx)
+        job_ctx["source"] = job_source
+        job_ctx["canonical"] = False
+        return _run_ai_review_inner(kind, job_ctx)
+    except (ValueError, OSError) as error:
+        step = Step(f"review:{kind}", kind, ctx["versions"].get(kind))
+        step.data["status_note"] = f"job workspace integrity check failed: {error}"
+        log = ctx["raw_dir"] / f"{kind}.log"
+        log.write_text(step.data["status_note"] + "\n", encoding="utf-8")
+        return store_step(step, ctx["run_dir"], [log])
+    finally:
+        if job_source is not None:
+            discard_copy(ctx, job_source)
+
+
+def _run_ai_review_inner(kind, ctx):
     source = ctx.get("source") or ctx["repo"]
     raw = ctx["raw_dir"] / f"{kind}.json"
     raw.unlink(missing_ok=True)
@@ -472,6 +558,8 @@ def run_ai_review(kind, ctx):
         step.data["status_note"] = f"{tool} output failed schema validation: {error}"
         return store_step(step, ctx["run_dir"], [log, raw])
     step.data["coverage_paths"] = sorted(set(extract_coverage_paths(data, source)) & set(ctx["plan"]["paths"]))
+    step.data["coverage_records"] = [record for record in extract_coverage_records(data, source)
+                                     if record["path"] in ctx["plan"]["paths"]]
     for key in ("base", "base_ref"):
         if isinstance(data, dict) and isinstance(data.get(key), str) and data[key] != plan_snapshot["base"]:
             step.data["status_note"] = f"{tool} output scope base does not match the trusted plan"
@@ -523,6 +611,21 @@ def disposition(step, findings_by_fp):
 
 
 
+def coverage_entries_from_records(records, covered_paths, evidence):
+    grouped = {}
+    for record in records or []:
+        bucket = grouped.setdefault(record["path"], {"reviewed": set(), "omitted": set(), "incomplete": set()})
+        bucket[record["status"]].add(record["boundary"])
+    entries = []
+    for path in sorted(set(covered_paths) | set(grouped)):
+        bucket = grouped.get(path, {"reviewed": set(), "omitted": set(), "incomplete": set()})
+        entries.append({"path": path, "status": "reviewed", "evidence": evidence,
+                        "boundaries": sorted(bucket["reviewed"]),
+                        "omitted_boundaries": sorted(bucket["omitted"]),
+                        "incomplete_boundaries": sorted(bucket["incomplete"])})
+    return entries
+
+
 def assemble(run_dir, registry_path=None):
     run_dir = Path(run_dir).resolve()
     plan = load_json(run_dir / "plan.json")
@@ -556,9 +659,8 @@ def assemble(run_dir, registry_path=None):
             continue
         kind = key.split(":", 1)[1]
         covered_paths = [path for path in step.get("coverage_paths", []) if path in plan["paths"]]
-        coverage = [{"path": path, "status": "reviewed", "evidence": f"{kind} execution {kind}/run-1",
-                     "boundaries": sorted(b for b, paths in plan["independent_boundaries"].items() if path in paths)}
-                    for path in covered_paths]
+        coverage = coverage_entries_from_records(step.get("coverage_records") or [], covered_paths,
+                                                 f"{kind} execution {kind}/run-1")
         status = disposition(step, merged)
         evidence = step.get("status_note") or f"{step['tool']} independent review"
         reviews.append({"reviewer": kind, "role": "independent", "snapshot_id": plan["snapshot_id"],
@@ -620,9 +722,22 @@ def ruleset_sha256s(config, repo, source):
     gitleaks_conf = ((config.get("gitleaks") or {}).get("config") or "")
     if gitleaks_conf:
         result["gitleaks"] = digest_path(gitleaks_conf)
+    supabase_parts = []
+    migrations = Path(source) / "supabase" / "migrations"
+    if migrations.is_dir():
+        digest = hashlib.sha256()
+        for entry in sorted(p for p in migrations.rglob("*") if p.is_file()):
+            digest.update(entry.relative_to(migrations).as_posix().encode())
+            digest.update(entry.read_bytes())
+        supabase_parts.append(digest.hexdigest())
+    config_path = Path(source) / "supabase" / "config.toml"
+    if config_path.is_file():
+        supabase_parts.append(sha256_file(config_path))
     ref_path = Path(source) / "supabase" / ".temp" / "project-ref"
     if ref_path.is_file():
-        result["supabase"] = sha256_file(ref_path)
+        supabase_parts.append(sha256_file(ref_path))
+    if supabase_parts:
+        result["supabase"] = hashlib.sha256("|".join(supabase_parts).encode()).hexdigest()
     return result
 
 
@@ -630,7 +745,11 @@ def do_run(args):
     run_dir = Path(args.run_dir).resolve()
     run_dir.mkdir(parents=True, exist_ok=True)
     (run_dir / "raw").mkdir(exist_ok=True)
-    config, _ = load_config(args.config)
+    config_path = getattr(args, "config", None)
+    repo_candidate = Path(args.repo).resolve()
+    if not config_path and (repo_candidate / "reviewgate.json").is_file():
+        config_path = str(repo_candidate / "reviewgate.json")
+    config, _ = load_config(config_path)
     plan, code = do_plan(args, run_dir)
     if plan is None:
         return code
@@ -654,7 +773,8 @@ def do_run(args):
            "versions": versions, "plan": plan, "timeout": int(budgets.get("tool_timeout_seconds", 600)),
            "ai_timeout": int(budgets.get("ai_timeout_seconds", 1800)), "config_sha256": config_sha256,
            "implementation_sha256": implementation_fingerprint(),
-           "ruleset_sha256s": ruleset_sha256s(config, repo, source)}
+           "ruleset_sha256s": ruleset_sha256s(config, repo, source),
+           "canonical": True, "verify_after": True}
     state = load_json(run_dir / "state.json")
     notes = []
     for check_id in check_ids:
@@ -684,7 +804,19 @@ def do_run(args):
         else:
             prefix = executable_prefix(str(argv[0]), config) if str(argv[0]) in TOOL_SPECS else []
             resolved = [*prefix, *argv[1:]] if prefix and prefix != [str(argv[0])] else list(argv)
-            state["steps"][check_id] = execute_scanner(check_id, tool_name, resolved, parser, ctx)
+            if parser is None:
+                job_ctx = dict(ctx)
+                job_ctx["source"] = disposable_copy(ctx, check_id.replace("/", "_"))
+                job_ctx["canonical"] = False
+                try:
+                    _argv2, _t2, _p2 = scanner_command(check_id, job_ctx)
+                    prefix2 = executable_prefix(str(resolved[0]), config) if str(resolved[0]) in TOOL_SPECS else []
+                    resolved2 = [*prefix2, *resolved[1:]] if prefix2 and prefix2 != [str(resolved[0])] else list(resolved)
+                    state["steps"][check_id] = execute_scanner(check_id, tool_name, resolved2, parser, job_ctx)
+                finally:
+                    discard_copy(ctx, job_ctx["source"])
+            else:
+                state["steps"][check_id] = execute_scanner(check_id, tool_name, resolved, parser, ctx)
         write_json(run_dir / "state.json", state)
     ai_jobs = []
     providers = config.get("providers") or {}
@@ -719,14 +851,21 @@ def do_run(args):
     state["notes"] = notes
     state["preflight"] = found
     write_json(run_dir / "state.json", state)
+    try:
+        _workspace.verify_workspace(repo, plan, source)
+    except ValueError as error:
+        print(f"review: final workspace integrity check failed: {error}", file=sys.stderr)
+        return 2
     report, readiness = assemble(run_dir, args.registry)
+    state["last_readiness"] = readiness
+    write_json(run_dir / "state.json", state)
     summary = {"plan_id": plan["plan_id"], "mode": plan["mode"], "risk": plan["risk"], "verdict": readiness["verdict"],
                "blockers": readiness["blockers"], "gaps": readiness["gaps"],
                "report": str(run_dir / "report.json"), "notes": notes,
                "steps": {key: {"outcome": value["outcome"], "exit_code": value["exit_code"],
                                "raw_findings": value["raw_count"], "merged_duplicates": value["merged"],
                                "note": value["status_note"]} for key, value in state["steps"].items()}}
-    print(json.dumps(summary, indent=2))
+    say(json.dumps(summary, indent=2))
     return 0 if readiness["verdict"] == "PASS" else 1
 
 
@@ -752,6 +891,8 @@ def normalize_ingested(finding, repo):
     if occurrences:
         normalized["occurrences"] = occurrences
     normalized["fingerprint"] = gate.finding_id(normalized)
+    for occurrence in normalized.get("occurrences", []):
+        occurrence.setdefault("id", occurrence_id(normalized["fingerprint"], occurrence))
     normalized["blocking"] = gate.blocking(normalized)
     if "fingerprint" in finding and finding["fingerprint"] != normalized["fingerprint"]:
         raise ValueError("ingested finding fingerprint does not match rule/path/symbol")
@@ -789,15 +930,28 @@ def do_ingest(args):
             path = confined_artifact(run_dir, artifact["reference"])
             if not path.is_file() or sha256_file(path) != artifact["sha256"]:
                 raise ValueError(f"ingested execution artifact missing or hash mismatch: {artifact['reference']}")
-    coverage = [{"path": path, "status": "reviewed", "evidence": payload.get("evidence") or "ingested reviewer coverage",
-                 "boundaries": sorted(b for b, paths in plan["independent_boundaries"].items() if path in paths)}
-                for path in coverage_paths]
+    required_pairs = {(b, p) for b, paths in plan["independent_boundaries"].items() for p in paths}
+    records = []
+    for raw_record in payload.get("coverage_records") or []:
+        if not isinstance(raw_record, dict):
+            raise ValueError("ingested coverage_records entries must be objects")
+        record_path = relpath(raw_record.get("path") or raw_record.get("file") or "", repo)
+        boundary = raw_record.get("boundary") or raw_record.get("surface")
+        record_status = raw_record.get("status") or raw_record.get("state") or "reviewed"
+        if record_status not in ("reviewed", "omitted", "incomplete"):
+            raise ValueError(f"invalid ingested coverage record status: {record_status}")
+        if record_path not in plan["paths"]:
+            raise ValueError(f"ingested coverage record path outside the plan paths: {record_path}")
+        if (boundary, record_path) not in required_pairs:
+            raise ValueError(f"ingested coverage record boundary does not apply to path: {boundary} {record_path}")
+        records.append({"path": record_path, "boundary": boundary, "status": record_status})
+    coverage = coverage_entries_from_records(records, coverage_paths,
+                                             payload.get("evidence") or "ingested reviewer coverage")
     if args.role == "primary":
-        complete = set(coverage_paths) >= set(plan["paths"])
+        reviewed_paths = set(coverage_paths) | {r["path"] for r in records if r["status"] == "reviewed"}
+        complete = reviewed_paths >= set(plan["paths"])
     else:
-        required_pairs = {(b, p) for b, paths in plan["independent_boundaries"].items() for p in paths}
-        covered_pairs = {(boundary, path) for path in coverage_paths
-                         for boundary in plan["independent_boundaries"] if path in plan["independent_boundaries"][boundary]}
+        covered_pairs = {(r["boundary"], r["path"]) for r in records if r["status"] == "reviewed"}
         complete = required_pairs <= covered_pairs
     has_confirmed_blocking = any(f["state"] == "confirmed" and gate.blocking(f) for f in findings)
     status = "FAIL" if has_confirmed_blocking else "PASS" if complete else "INCOMPLETE"
@@ -823,28 +977,46 @@ def do_ingest(args):
         record["reviewer"] = record["reviewer"] if args.reviewer != "host" else "host-ingested"
     write_json(run_dir / "state.json", state)
     report, readiness = assemble(run_dir, args.registry)
-    print(json.dumps({"verdict": readiness["verdict"], "blockers": readiness["blockers"], "gaps": readiness["gaps"]}, indent=2))
+    say(json.dumps({"verdict": readiness["verdict"], "blockers": readiness["blockers"], "gaps": readiness["gaps"]}, indent=2))
     return 0 if readiness["verdict"] == "PASS" else 1
 
 
 def do_triage(args):
     run_dir = Path(args.run_dir).resolve()
     state = load_json(run_dir / "state.json")
-    found = 0
+    selector = getattr(args, "occurrence", None)
     pools = [state["steps"][k]["findings"] for k in state["steps"]]
     pools += [r["findings"] for r in state.get("reviews_ingested", [])]
+    def matches(finding):
+        return finding["fingerprint"] == args.fingerprint
+    def occurrence_matches(occurrence):
+        label = f"{occurrence.get('source')}:{occurrence.get('line')}"
+        return selector in (occurrence.get("id") or "", occurrence.get("native_id") or "", label)
+    if selector:
+        any_hit = any(occurrence_matches(occ) for pool in pools for finding in pool if matches(finding)
+                      for occ in finding.get("occurrences", []))
+        if not any_hit:
+            print(f"review: unknown occurrence {selector} for finding {args.fingerprint}", file=sys.stderr)
+            return 2
+    found = 0
     for pool in pools:
         for finding in pool:
-            if finding["fingerprint"] == args.fingerprint:
-                finding["state"] = args.state
+            if matches(finding):
+                if selector:
+                    for occurrence in finding.get("occurrences", []):
+                        if occurrence_matches(occurrence):
+                            occurrence["state"] = args.state
+                            found += 1
+                else:
+                    finding["state"] = args.state
+                    found += 1
                 finding["evidence"] += f" Triaged {args.state}: {args.reason}"
-                found += 1
     if not found:
         print(f"review: unknown finding {args.fingerprint}", file=sys.stderr)
         return 2
     write_json(run_dir / "state.json", state)
     _report, readiness = assemble(run_dir, args.registry)
-    print(json.dumps({"verdict": readiness["verdict"], "blockers": readiness["blockers"], "gaps": readiness["gaps"]}, indent=2))
+    say(json.dumps({"verdict": readiness["verdict"], "blockers": readiness["blockers"], "gaps": readiness["gaps"]}, indent=2))
     return 0 if readiness["verdict"] == "PASS" else 1
 
 
@@ -879,7 +1051,7 @@ def do_handoff(args):
     target = run_dir / f"handoff-{args.kind}.md"
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
-    print(str(target))
+    say(str(target))
     return 0
 
 
@@ -896,24 +1068,320 @@ def add_plan_arguments(parser):
     parser.add_argument("--architecture", action="store_true")
 
 
+
+ENVELOPE_DONE = False
+
+
+def build_envelope(command, run_dir, extra=None):
+    env = {"schema_version": 1, "command": command, "run_id": None, "snapshot_id": None,
+           "plan_id": None, "mode": None, "risk": None, "verdict": None,
+           "execution_status": "unknown", "required_checks": [], "completed_checks": [],
+           "missing_checks": [], "findings": 0, "coverage_gaps": [],
+           "evidence_references": [],
+           "limitations": ["consistency-only unless strict attestation is supplied and verified",
+                           "candidate-controlled executions are not trusted evidence"],
+           "next_actions": []}
+    if run_dir:
+        run_dir = Path(run_dir)
+        env["run_id"] = run_dir.name or None
+        plan = load_json(run_dir / "plan.json") if (run_dir / "plan.json").is_file() else {}
+        report = load_json(run_dir / "report.json") if (run_dir / "report.json").is_file() else {}
+        state = load_json(run_dir / "state.json") if (run_dir / "state.json").is_file() else {}
+        env["snapshot_id"] = plan.get("snapshot_id")
+        env["plan_id"] = plan.get("plan_id")
+        env["mode"] = plan.get("mode")
+        env["risk"] = plan.get("risk")
+        env["verdict"] = report.get("verdict") or (state.get("last_readiness") or {}).get("verdict")
+        env["required_checks"] = plan.get("required_checks", [])
+        steps = state.get("steps", {})
+        env["completed_checks"] = sorted(k for k, v in steps.items() if v.get("outcome") != "error")
+        env["missing_checks"] = [c for c in env["required_checks"]
+                                 if c not in steps or steps[c].get("outcome") == "error"]
+        env["findings"] = len(report.get("findings", []))
+        env["coverage_gaps"] = (state.get("last_readiness") or {}).get("gaps", [])
+        env["evidence_references"] = sorted({a["reference"] for v in steps.values()
+                                             for a in v.get("artifacts", [])})
+        env["execution_status"] = "complete" if report else "partial" if steps else "unknown"
+        if env["verdict"] == "PASS":
+            env["next_actions"] = ["no action required; merging still needs human approval"]
+        elif env["verdict"] == "FAIL":
+            env["next_actions"] = ["fix confirmed blockers, then rerun review"]
+        elif env["verdict"] == "INCOMPLETE":
+            env["next_actions"] = ["complete missing checks or reviews, triage findings, rerun"]
+        else:
+            env["next_actions"] = ["run review to produce a report"]
+    if extra:
+        env.update(extra)
+    return env
+
+
+def _config_for(args):
+    config_path = getattr(args, "config", None)
+    repo_candidate = Path(getattr(args, "repo", ".") or ".").resolve()
+    if not config_path and (repo_candidate / "reviewgate.json").is_file():
+        config_path = str(repo_candidate / "reviewgate.json")
+    return load_config(config_path)
+
+
+def do_doctor(args):
+    config, _ = _config_for(args)
+    found = preflight(config)
+    tools = found["tools"]
+    missing = [name for name, info in tools.items() if name != "git" and not info.get("available")]
+    say(f"python {found['python']} on {found['platform']}")
+    git_info = tools.get("git") or {}
+    say(f"git {'available ' + str(git_info.get('version')) if git_info.get('available') else 'MISSING'}")
+    for name, info in sorted(tools.items()):
+        if name == "git":
+            continue
+        state = "available" if info.get("available") else "missing"
+        compat = info.get("compatible")
+        say(f"{name}: {state} version={info.get('version')} compatible={compat} supported>={info.get('supported')}")
+    if missing:
+        say("missing tools: " + ", ".join(sorted(missing)))
+        say("install them manually or pin executables in the operator config; doctor never installs software")
+    if QUIET:
+        global ENVELOPE_DONE
+        summary = {name: {"available": info.get("available"), "version": info.get("version"),
+                          "compatible": info.get("compatible"), "supported": info.get("supported")}
+                   for name, info in tools.items()}
+        print(json.dumps(build_envelope("doctor", None,
+                                        {"execution_status": "complete", "tools": summary,
+                                         "missing_checks": sorted(missing)}), indent=2))
+        ENVELOPE_DONE = True
+    return 0
+
+
+def do_status(args):
+    run_dir = Path(args.run_dir).resolve()
+    state_path = run_dir / "state.json"
+    if not state_path.is_file():
+        print(f"status: no run state in {run_dir}", file=sys.stderr)
+        return 2
+    state = load_json(state_path)
+    plan = load_json(run_dir / "plan.json") if (run_dir / "plan.json").is_file() else {}
+    say(f"run {run_dir.name}: mode={plan.get('mode')} risk={plan.get('risk')} plan={plan.get('plan_id')}")
+    for key, step in sorted(state.get("steps", {}).items()):
+        say(f"  {key}: outcome={step.get('outcome')} exit={step.get('exit_code')} {step.get('status_note', '')}")
+    say(f"ingested reviews: {len(state.get('reviews_ingested', []))}")
+    return 0
+
+
+def do_init(args):
+    repo = Path(args.repo).resolve()
+    target = repo / "reviewgate.json"
+    if target.is_file() and not getattr(args, "force", False):
+        print(f"review: {target} already exists; refusing to overwrite (use --force)", file=sys.stderr)
+        return 2
+    extensions, total = {}, 0
+    skip = {".git", "node_modules", "__pycache__", ".venv"}
+    for path in repo.rglob("*"):
+        if any(part in skip for part in path.parts):
+            continue
+        if path.is_file():
+            total += 1
+            if total > 20000:
+                break
+            extensions[path.suffix.lower() or "(none)"] = extensions.get(path.suffix.lower() or "(none)", 0) + 1
+    detected_files = [name for name in ("package.json", "pyproject.toml", "requirements.txt", "go.mod",
+                                        "Cargo.toml", "pom.xml", "Makefile", "reviewgate.json")
+                      if (repo / name).is_file()]
+    config = {"version": 1, "proposed": True, "trusted": False,
+              "detected": {"files_scanned": total,
+                           "top_extensions": dict(sorted(extensions.items(), key=lambda kv: -kv[1])[:10]),
+                           "project_files": detected_files,
+                           "workflows": (repo / ".github" / "workflows").is_dir(),
+                           "supabase": (repo / "supabase").is_dir()},
+              "required_checks": [], "commands": {}, "budgets": {"max_ai_reviews": 2}}
+    write_json(target, config)
+    say(f"wrote proposed config {target} (not trusted until an operator approves it)")
+    return 0
+
+
+def do_findings(args):
+    run_dir = Path(args.run_dir).resolve()
+    report_path = run_dir / "report.json"
+    require(report_path.is_file(), f"no report in {run_dir}; run review first")
+    report = load_json(report_path)
+    shown = 0
+    for finding in report.get("findings", []):
+        if getattr(args, "severity", None) and finding.get("severity") != args.severity:
+            continue
+        if getattr(args, "state", None) and finding.get("state") != args.state:
+            continue
+        if getattr(args, "category", None) and finding.get("category") != args.category:
+            continue
+        shown += 1
+        occ_note = ""
+        occ_states = [o.get("state") for o in finding.get("occurrences", []) if o.get("state")]
+        if occ_states:
+            occ_note = f" occurrences={','.join(occ_states)}"
+        say(f"{finding['fingerprint'][:12]} {finding.get('severity')}/{finding.get('category')} "
+            f"{finding.get('state')} {finding.get('path')}:{finding.get('line')} {finding.get('title')}{occ_note}")
+    say(f"{shown} finding(s) shown")
+    return 0
+
+
+def do_report(args):
+    run_dir = Path(args.run_dir).resolve()
+    report_path = run_dir / "report.json"
+    require(report_path.is_file(), f"no report in {run_dir}; run review first")
+    report = load_json(report_path)
+    if getattr(args, "format", "md") == "json":
+        say(json.dumps(report, indent=2))
+        return 0
+    plan = load_json(run_dir / "plan.json") if (run_dir / "plan.json").is_file() else {}
+    state = load_json(run_dir / "state.json") if (run_dir / "state.json").is_file() else {}
+    readiness = state.get("last_readiness") or {}
+    lines = [f"# Review report", "", f"Verdict: {report.get('verdict')}  Mode: {plan.get('mode')}  Risk: {plan.get('risk')}",
+             f"Snapshot: `{plan.get('snapshot_id')}`  Plan: `{plan.get('plan_id')}`", ""]
+    lines.append("Blockers:")
+    lines += [f"- {item}" for item in readiness.get("blockers", [])] or ["- none"]
+    lines.append("")
+    lines.append("Gaps:")
+    lines += [f"- {item}" for item in readiness.get("gaps", [])] or ["- none"]
+    lines.append("")
+    lines.append(f"Findings ({len(report.get('findings', []))}):")
+    for finding in report.get("findings", []):
+        lines.append(f"- [{finding.get('severity')}/{finding.get('category')}/{finding.get('state')}] "
+                     f"{finding.get('title')} ({finding.get('path')}:{finding.get('line')})")
+    text = "\n".join(lines) + "\n"
+    if getattr(args, "out", None):
+        Path(args.out).write_text(text, encoding="utf-8", newline="\n")
+        say(str(args.out))
+    else:
+        say(text.rstrip())
+    return 0
+
+
+def _apply_mode_floor(args):
+    floor = {"fast": "low", "standard": "standard", "deep": "high"}.get(getattr(args, "mode", None))
+    if floor and gate.RISKS.index(floor) > gate.RISKS.index(args.min_risk):
+        args.min_risk = floor
+
+
+def dispatch(args):
+    command = args.command
+    if command == "preflight":
+        config, _ = _config_for(args)
+        found = preflight(config)
+        if QUIET:
+            global ENVELOPE_DONE
+            summary = {name: {"available": info.get("available"), "version": info.get("version"),
+                              "compatible": info.get("compatible"), "supported": info.get("supported")}
+                       for name, info in found["tools"].items()}
+            print(json.dumps(build_envelope("preflight", None,
+                                            {"execution_status": "complete", "tools": summary}), indent=2))
+            ENVELOPE_DONE = True
+        else:
+            print(json.dumps(found, indent=2))
+        return 0
+    if command == "plan":
+        plan, code = do_plan(args, Path(args.run_dir) if getattr(args, "run_dir", None) else None)
+        if plan is not None and not QUIET:
+            print(json.dumps(plan, indent=2))
+        return code
+    if command == "doctor":
+        return do_doctor(args)
+    if command == "status":
+        return do_status(args)
+    if command == "init":
+        return do_init(args)
+    if command == "findings":
+        return do_findings(args)
+    if command == "report":
+        return do_report(args)
+    if command == "review":
+        _apply_mode_floor(args)
+        return do_run(args)
+    if command in ("run", "resume"):
+        return do_run(args)
+    if command == "pre-pr":
+        args.strict = True
+        return do_run(args)
+    if command == "audit":
+        if not getattr(args, "base", None):
+            result = subprocess.run(["git", "-C", str(args.repo), "rev-list", "--max-parents=0", "HEAD"],
+                                    capture_output=True, text=True)
+            require(result.returncode == 0 and result.stdout.strip(), "cannot resolve root commit for audit base")
+            args.base = result.stdout.strip().splitlines()[0]
+        args.scope = "committed"
+        return do_run(args)
+    if command == "assemble":
+        _report, readiness = assemble(Path(args.run_dir), args.registry)
+        say(json.dumps(readiness, indent=2))
+        return 0 if readiness["verdict"] == "PASS" else 1
+    if command == "ingest-review":
+        return do_ingest(args)
+    if command == "triage":
+        return do_triage(args)
+    if command == "handoff":
+        return do_handoff(args)
+    if command == "verify":
+        argv = [sys.executable, str(VERIFIER), "verify", "--repo", str(args.repo), *plan_args(args),
+                str(Path(args.run_dir) / "report.json")]
+        if args.registry:
+            argv += ["--registry", str(args.registry)]
+        if args.registry_sha256:
+            argv += ["--registry-sha256", args.registry_sha256]
+        if args.attestation:
+            argv += ["--attestation", str(args.attestation)]
+        if args.attestation_sha256:
+            argv += ["--attestation-sha256", args.attestation_sha256]
+        if getattr(args, "require_attestation_hmac", False):
+            argv += ["--require-attestation-hmac"]
+        if getattr(args, "attestation_key_env", None):
+            argv += ["--attestation-key-env", args.attestation_key_env]
+        result = subprocess.run(argv, capture_output=True, text=True)
+        if QUIET:
+            verdict = None
+            try:
+                verdict = json.loads(result.stdout).get("verdict")
+            except (ValueError, AttributeError):
+                pass
+            status = "verified" if result.returncode == 0 else "invalid" if result.returncode == 2 else "valid"
+            print(result.stderr, end="", file=sys.stderr)
+            print(json.dumps(build_envelope("verify", args.run_dir,
+                                            {"verdict": verdict, "execution_status": status}), indent=2))
+        else:
+            print(result.stdout, end="")
+            print(result.stderr, end="", file=sys.stderr)
+        return result.returncode
+    return 2
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     pre = commands.add_parser("preflight")
     pre.add_argument("--config")
     pre.add_argument("--repo", default=".")
+    pre.add_argument("--json", action="store_true")
     plan_cmd = commands.add_parser("plan")
     add_plan_arguments(plan_cmd)
     plan_cmd.add_argument("--run-dir")
+    plan_cmd.add_argument("--json", action="store_true")
     run_cmd = commands.add_parser("run")
     add_plan_arguments(run_cmd)
     run_cmd.add_argument("--run-dir", required=True)
     run_cmd.add_argument("--config")
     run_cmd.add_argument("--authorize-deepsec", action="store_true")
     run_cmd.add_argument("--registry")
+    run_cmd.add_argument("--json", action="store_true")
+    for alias in ("review", "resume", "pre-pr", "audit"):
+        sub = commands.add_parser(alias)
+        add_plan_arguments(sub)
+        sub.add_argument("--run-dir", required=True)
+        sub.add_argument("--config")
+        sub.add_argument("--authorize-deepsec", action="store_true")
+        sub.add_argument("--registry")
+        sub.add_argument("--json", action="store_true")
+        if alias == "review":
+            sub.add_argument("--mode", choices=("fast", "standard", "deep"))
     asm = commands.add_parser("assemble")
     asm.add_argument("--run-dir", required=True)
     asm.add_argument("--registry")
+    asm.add_argument("--json", action="store_true")
     ing = commands.add_parser("ingest-review")
     ing.add_argument("--run-dir", required=True)
     ing.add_argument("--file", required=True)
@@ -921,16 +1389,20 @@ def main():
     ing.add_argument("--role", choices=("primary", "independent"), required=True)
     ing.add_argument("--repo", default=".")
     ing.add_argument("--registry")
+    ing.add_argument("--json", action="store_true")
     tri = commands.add_parser("triage")
     tri.add_argument("--run-dir", required=True)
     tri.add_argument("--fingerprint", required=True)
     tri.add_argument("--state", choices=("confirmed", "refuted", "unverified", "resolved"), required=True)
     tri.add_argument("--reason", required=True)
+    tri.add_argument("--occurrence")
     tri.add_argument("--registry")
+    tri.add_argument("--json", action="store_true")
     hand = commands.add_parser("handoff")
     hand.add_argument("--run-dir", required=True)
     hand.add_argument("--kind", choices=("primary", "tob", "openqodex", "deepsec"), required=True)
     hand.add_argument("--config")
+    hand.add_argument("--json", action="store_true")
     ver = commands.add_parser("verify")
     add_plan_arguments(ver)
     ver.add_argument("--run-dir", required=True)
@@ -940,54 +1412,46 @@ def main():
     ver.add_argument("--attestation-sha256")
     ver.add_argument("--require-attestation-hmac", action="store_true")
     ver.add_argument("--attestation-key-env")
+    ver.add_argument("--json", action="store_true")
+    doc = commands.add_parser("doctor")
+    doc.add_argument("--config")
+    doc.add_argument("--repo", default=".")
+    doc.add_argument("--json", action="store_true")
+    sta = commands.add_parser("status")
+    sta.add_argument("--run-dir", required=True)
+    sta.add_argument("--json", action="store_true")
+    ini = commands.add_parser("init")
+    ini.add_argument("--repo", default=".")
+    ini.add_argument("--force", action="store_true")
+    ini.add_argument("--json", action="store_true")
+    fin = commands.add_parser("findings")
+    fin.add_argument("--run-dir", required=True)
+    fin.add_argument("--severity")
+    fin.add_argument("--state")
+    fin.add_argument("--category")
+    fin.add_argument("--json", action="store_true")
+    rep_cmd = commands.add_parser("report")
+    rep_cmd.add_argument("--run-dir", required=True)
+    rep_cmd.add_argument("--format", choices=("md", "json"), default="md")
+    rep_cmd.add_argument("--out")
+    rep_cmd.add_argument("--json", action="store_true")
     args = parser.parse_args()
+    global QUIET, ENVELOPE_DONE
+    QUIET = bool(getattr(args, "json", False))
+    ENVELOPE_DONE = False
     try:
-        if args.command == "preflight":
-            config, _ = load_config(args.config)
-            print(json.dumps(preflight(config), indent=2))
-            return 0
-        if args.command == "plan":
-            plan, code = do_plan(args, Path(args.run_dir) if args.run_dir else None)
-            if plan is not None:
-                print(json.dumps(plan, indent=2))
-            return code
-        if args.command == "run":
-            return do_run(args)
-        if args.command == "assemble":
-            _report, readiness = assemble(Path(args.run_dir), args.registry)
-            print(json.dumps(readiness, indent=2))
-            return 0 if readiness["verdict"] == "PASS" else 1
-        if args.command == "ingest-review":
-            return do_ingest(args)
-        if args.command == "triage":
-            return do_triage(args)
-        if args.command == "handoff":
-            return do_handoff(args)
-        if args.command == "verify":
-            extra = [*plan_args(args), "--repo", str(args.repo)]
-            # verifier_call already adds --repo; rebuild without duplicate
-            argv = [sys.executable, str(VERIFIER), "verify", "--repo", str(args.repo), *plan_args(args),
-                    str(Path(args.run_dir) / "report.json")]
-            if args.registry:
-                argv += ["--registry", str(args.registry)]
-            if args.registry_sha256:
-                argv += ["--registry-sha256", args.registry_sha256]
-            if args.attestation:
-                argv += ["--attestation", str(args.attestation)]
-            if args.attestation_sha256:
-                argv += ["--attestation-sha256", args.attestation_sha256]
-            if getattr(args, "require_attestation_hmac", False):
-                argv += ["--require-attestation-hmac"]
-            if getattr(args, "attestation_key_env", None):
-                argv += ["--attestation-key-env", args.attestation_key_env]
-            result = subprocess.run(argv, capture_output=True, text=True)
-            print(result.stdout, end="")
-            print(result.stderr, end="", file=sys.stderr)
-            return result.returncode
+        rc = dispatch(args)
     except (ValueError, OSError, json.JSONDecodeError) as error:
-        print(f"review: {error}", file=sys.stderr)
+        if QUIET:
+            print(json.dumps(build_envelope(args.command, getattr(args, "run_dir", None),
+                                            {"execution_status": "invalid",
+                                             "limitations": [str(error)]}), indent=2))
+        else:
+            print(f"review: {error}", file=sys.stderr)
         return 2
-    return 2
+    if QUIET and not ENVELOPE_DONE and args.command != "verify":
+        print(json.dumps(build_envelope(args.command, getattr(args, "run_dir", None)), indent=2))
+    return rc
 
 
 if __name__ == "__main__":

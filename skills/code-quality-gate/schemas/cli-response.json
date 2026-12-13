@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "reviewgate CLI JSON envelope",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "command", "run_id", "snapshot_id", "plan_id", "mode", "risk",
+               "verdict", "execution_status", "required_checks", "completed_checks", "missing_checks",
+               "findings", "coverage_gaps", "evidence_references", "limitations", "next_actions"],
+  "properties": {
+    "schema_version": {"type": "integer", "const": 1},
+    "command": {"type": "string", "minLength": 1},
+    "run_id": {"type": ["string", "null"]},
+    "snapshot_id": {"type": ["string", "null"]},
+    "plan_id": {"type": ["string", "null"]},
+    "mode": {"type": ["string", "null"]},
+    "risk": {"type": ["string", "null"]},
+    "verdict": {"type": ["string", "null"]},
+    "execution_status": {"type": "string", "enum": ["complete", "partial", "unknown", "invalid", "verified", "valid"]},
+    "required_checks": {"type": "string"},
+    "completed_checks": {"type": "array", "items": {"type": "string"}},
+    "missing_checks": {"type": "array", "items": {"type": "string"}},
+    "findings": {"type": "array", "items": {"type": "object"}},
+    "coverage_gaps": {"type": "array", "items": {"type": "string"}},
+    "evidence_references": {"type": "array", "items": {"type": "string"}},
+    "limitations": {"type": "array", "items": {"type": "string"}},
+    "next_actions": {"type": "array", "items": {"type": "string"}}
+  }
+}

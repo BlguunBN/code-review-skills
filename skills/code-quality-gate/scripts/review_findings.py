@@ -54,30 +54,51 @@ def relpath(value, repo):
     return text
 
 
-def make_finding(rule, path, symbol, line, title, impact, evidence, remediation, severity, category, cwe=None, source=""):
+def occurrence_id(fingerprint, occurrence):
+    material = "|".join((fingerprint, str(occurrence.get("source", "")),
+                         str(occurrence.get("native_id") or ""), str(occurrence.get("line", ""))))
+    return hashlib.sha256(material.encode()).hexdigest()
+
+
+def make_finding(rule, path, symbol, line, title, impact, evidence, remediation, severity, category, cwe=None, source="", native_id=None):
     severity = severity if severity in SEVERITY_ORDER else "medium"
     line_number = max(1, int(line or 1))
+    occurrence = {"line": line_number, "source": str(source or rule).split(":", 1)[0]}
+    if native_id:
+        occurrence["native_id"] = str(native_id)[:200]
     finding = {"rule": str(rule), "path": path, "symbol": str(symbol), "line": line_number,
                "title": str(title)[:200] or str(rule), "impact": str(impact), "evidence": str(evidence),
                "remediation": str(remediation), "severity": severity, "state": "unverified",
                "category": category, "blocking": False,
-               "occurrences": [{"line": line_number, "source": str(source or rule).split(":", 1)[0]}]}
+               "occurrences": [occurrence]}
     if cwe and re.fullmatch(r"CWE-[1-9][0-9]*", cwe):
         finding["cwe"] = cwe
     finding["fingerprint"] = gate.finding_id(finding)
+    occurrence["id"] = occurrence_id(finding["fingerprint"], occurrence)
     finding["blocking"] = gate.blocking(finding)
     return finding
 
 
+def _occurrence_key(item):
+    return (item.get("line"), item.get("source"), item.get("native_id") or "")
+
+
 def union_occurrences(current, incoming):
-    seen = {(item.get("line"), item.get("source")) for item in current.get("occurrences", [])}
+    by_key = {_occurrence_key(item): item for item in current.get("occurrences", [])}
     merged = list(current.get("occurrences", []))
     for item in incoming.get("occurrences", []):
-        key = (item.get("line"), item.get("source"))
-        if key not in seen:
-            seen.add(key)
-            merged.append(dict(item))
-    merged.sort(key=lambda item: (item.get("line", 0), str(item.get("source", ""))))
+        key = _occurrence_key(item)
+        if key in by_key:
+            existing = by_key[key]
+            if item.get("state") and STATE_RANK.get(item["state"], 2) > STATE_RANK.get(existing.get("state", "unverified"), 2):
+                existing["state"] = item["state"]
+            for field in ("native_id", "id"):
+                if item.get(field) and not existing.get(field):
+                    existing[field] = item[field]
+        else:
+            by_key[key] = dict(item)
+            merged.append(by_key[key])
+    merged.sort(key=lambda item: (item.get("line", 0), str(item.get("source", "")), str(item.get("native_id") or "")))
     current["occurrences"] = merged
 
 
@@ -149,7 +170,8 @@ def parse_gitleaks(data, repo):
                                      "A credential may be exposed in source or history.",
                                      f"{item.get('Description', 'Secret-like content detected.')} at {file}:{line}; matched material redacted.",
                                      "Rotate the credential, remove it from history, and load secrets from an approved source.",
-                                     "high", "security", source="gitleaks"))
+                                     "high", "security", source="gitleaks",
+                                      native_id=item.get("Fingerprint") or f"{rule}:{line}:{item.get('StartColumn', '')}"))
     return findings
 
 
@@ -176,12 +198,13 @@ def parse_osv(data, repo):
                                              "Known vulnerability in a dependency.",
                                              f"{name}@{version} matches {vid}.",
                                              "Upgrade the dependency to a fixed version.",
-                                             severity, "security", source="osv-scanner"))
+                                             severity, "security", source="osv-scanner", native_id=str(vid)))
     return findings
 
 
 def parse_semgrep(data, repo):
     require(isinstance(data, dict) and isinstance(data.get("results"), list), "semgrep output must be an object with a results list")
+    require(not data.get("errors"), "semgrep reported errors; results may be partial")
     findings = []
     for item in data["results"]:
         require(isinstance(item, dict), "semgrep results must be objects")
@@ -221,7 +244,8 @@ def parse_zizmor(data, repo):
                                          "CI workflow security finding.",
                                          f"{ident}: {desc}",
                                          "Apply the zizmor remediation for this workflow check.",
-                                         map_severity(item.get("severity"), "medium"), "security", source="zizmor"))
+                                         map_severity(item.get("severity"), "medium"), "security", source="zizmor",
+                                          native_id=f"{ident}:{location.get('row', location.get('line', ''))}"))
     return findings
 
 
@@ -235,10 +259,19 @@ def _is_finding_node(node, source):
                 and ("title" in node or "message" in node or "severity" in node or source in ("openqodex", "deepsec")))
 
 
+BAD_STATUSES = {"incomplete", "partial", "error", "failed", "truncated"}
+
+
+def _ruleish(node):
+    return node.get("rule") or node.get("ruleId") or node.get("rule_id") or node.get("check_id") or node.get("id")
+
+
 def generic_findings(data, repo, source):
     if isinstance(data, list):
         pass
     elif isinstance(data, dict):
+        status = str(data.get("status") or data.get("state") or "").strip().lower()
+        require(status not in BAD_STATUSES, f"{source} reported incomplete status: {status}")
         list_keys = [key for key in ("findings", "results", "issues") if isinstance(data.get(key), list)]
         require(bool(list_keys), f"{source} output has no findings list")
     else:
@@ -250,6 +283,8 @@ def generic_findings(data, repo, source):
         if isinstance(node, list):
             stack.extend(node)
         elif isinstance(node, dict):
+            if _ruleish(node) and _finding_file(node) and not _is_finding_node(node, source):
+                raise ValueError(f"{source} output contains a partial finding record")
             if _is_finding_node(node, source):
                 rule = node.get("rule") or node.get("ruleId") or node.get("rule_id") or node.get("check_id")
                 file = _finding_file(node)
@@ -261,7 +296,7 @@ def generic_findings(data, repo, source):
                                           str(node.get("remediation") or "Review and remediate."),
                                           map_severity(node.get("severity"), "medium"),
                                           "security" if node.get("category") == "security" else "quality",
-                                          source=source))
+                                          source=source, native_id=node.get("id") or node.get("fingerprint") or node.get("ruleId")))
             stack.extend(node.values())
     if isinstance(data, list) and data and not found:
         raise ValueError(f"{source} output list contained no recognizable findings")
@@ -306,8 +341,6 @@ def extract_coverage_paths(data, repo):
         if isinstance(node, list):
             stack.extend(node)
         elif isinstance(node, dict):
-            if _is_finding_node(node, "openqodex"):
-                covered.add(relpath(_finding_file(node), repo))
             for key in COVERAGE_KEYS:
                 if key not in node:
                     continue
@@ -321,6 +354,71 @@ def extract_coverage_paths(data, repo):
                             covered.add(relpath(entry_key, repo))
             stack.extend(node.values())
     return covered
+
+
+COVERAGE_RECORD_KEYS = ("coverage_records", "boundaries_checked", "security_coverage", "coverage")
+
+
+def _record_status(value):
+    text = str(value or "").strip().lower()
+    if text in COVERAGE_OK_STATUSES or text in ("reviewed",):
+        return "reviewed"
+    if text == "omitted":
+        return "omitted"
+    return "incomplete"
+
+
+def extract_coverage_records(data, repo):
+    """Explicit (path, boundary, status) records only. Finding nodes never credit."""
+    records = []
+
+    def add(path_value, boundary, status_value):
+        if path_value and isinstance(boundary, str) and boundary.strip():
+            records.append({"path": relpath(path_value, repo), "boundary": boundary.strip(),
+                            "status": _record_status(status_value)})
+
+    def collect(value):
+        if isinstance(value, list):
+            for entry in value:
+                if not isinstance(entry, dict):
+                    continue
+                path_value = _finding_file(entry)
+                status_value = entry.get("status") or entry.get("state")
+                boundaries = entry.get("boundaries")
+                if isinstance(boundaries, list):
+                    for boundary in boundaries:
+                        add(path_value, boundary, status_value or "reviewed")
+                else:
+                    add(path_value, entry.get("boundary") or entry.get("surface"), status_value)
+        elif isinstance(value, dict):
+            for path_value, sub in value.items():
+                if isinstance(sub, dict):
+                    for boundary, status_value in sub.items():
+                        add(path_value, boundary, status_value if isinstance(status_value, str) else "reviewed")
+                elif isinstance(sub, list):
+                    for boundary in sub:
+                        add(path_value, boundary, "reviewed")
+
+    def walk(node):
+        if isinstance(node, list):
+            for item in node:
+                walk(item)
+        elif isinstance(node, dict):
+            for key in COVERAGE_RECORD_KEYS:
+                if key in node:
+                    collect(node[key])
+            for key, item in node.items():
+                if key not in COVERAGE_RECORD_KEYS:
+                    walk(item)
+
+    walk(data)
+    seen, unique = set(), []
+    for record in records:
+        marker = (record["path"], record["boundary"], record["status"])
+        if marker not in seen:
+            seen.add(marker)
+            unique.append(record)
+    return unique
 
 
 PARSERS = {"gitleaks": parse_gitleaks, "osv-scanner": parse_osv, "semgrep": parse_semgrep,

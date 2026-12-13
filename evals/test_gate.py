@@ -459,6 +459,32 @@ class GateTests(unittest.TestCase):
                              env={"GATE_ATTESTATION_KEY": "wrong-key"})
         self.assertEqual(result.returncode, 2)
 
+    def test_occurrence_confirmed_state_blocks_despite_refuted_finding(self):
+        self.write("README.md", "# Candidate\n")
+        plan = self.plan()
+        report = self.report(plan)
+        finding = self.finding(state="refuted", category="security")
+        finding["occurrences"] = [{"line": 3, "source": "fixture", "state": "confirmed"}]
+        report["findings"] = [finding]
+        report["verdict"] = "FAIL"
+        result = self.verify(report)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("blocking finding", result.stdout)
+
+    def test_coverage_incomplete_status_gaps(self):
+        self.write("auth/policy.ts", "export const canRead = true\n")
+        plan = self.plan()
+        report = self.report(plan, independent=True)
+        review = next(r for r in report["reviews"] if r["role"] == "independent")
+        self.assertTrue(review["coverage"])
+        review["coverage"][0] = {"path": review["coverage"][0]["path"], "status": "incomplete",
+                                 "evidence": "", "boundaries": [],
+                                 "incomplete_boundaries": ["authorization"]}
+        report["verdict"] = "INCOMPLETE"
+        result = self.verify(report)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("missing independent coverage", result.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
