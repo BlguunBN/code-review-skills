@@ -1,0 +1,462 @@
+[
+  {
+    "id": "c72b8e10",
+    "family": "f03",
+    "split": "pilot",
+    "files": [
+      {
+        "path": "CONTRACT.md",
+        "before": "# Contract\n\nThe picker shows enabled rows from its current input and toggles each choice independently by row ID. Applying submits selected IDs that are still enabled, in the current row order. The caller can replace the rows at any time.\n"
+      },
+      {
+        "path": "Picker.jsx",
+        "before": "import { useMemo, useState } from \"react\";\nimport { availableRows } from \"./rows.js\";\n\nexport function Picker({ rows, onPick }) {\n  const [selected, setSelected] = useState([]);\n  const available = useMemo(() => availableRows(rows), [rows]);\n\n  function toggle(id) {\n    setSelected(ids => ids.includes(id) ? ids.filter(value => value !== id) : [...ids, id]);\n  }\n\n  return (\n    <section>\n      {available.map(row => (\n        <button key={row.id} aria-pressed={selected.includes(row.id)} onClick={() => toggle(row.id)}>\n          {row.title}\n        </button>\n      ))}\n      <button onClick={() => onPick(available.filter(row => selected.includes(row.id)).map(row => row.id))}>\n        Apply\n      </button>\n    </section>\n  );\n}\n"
+      },
+      {
+        "path": "rows.js",
+        "before": "export function availableRows(rows) {\n  return rows.filter(row => !row.disabled);\n}\n",
+        "after": "export function availableRows(rows) {\n  return rows.filter(row => row.disabled);\n}\n"
+      }
+    ],
+    "witness": {
+      "kind": "draft"
+    }
+  },
+  {
+    "id": "cdd82021",
+    "family": "f05",
+    "split": "pilot",
+    "files": [
+      {
+        "path": "CONTRACT.md",
+        "before": "# Contract\n\nThe batch editor offers an action only when an enabled rule lists its exact name for the requested collection. Enabled rules for one collection contribute their union of action names. Missing rules yield an empty action set.\n"
+      },
+      {
+        "path": "policy.py",
+        "before": "from grants import actions_for\n\n\ndef may_apply(rules, collection_id, action):\n    return action in actions_for(rules, collection_id)\n",
+        "after": "from grants import actions_for\n\n\ndef may_apply(rules, collection_id, action):\n    return action.strip() in actions_for(rules, collection_id)\n"
+      },
+      {
+        "path": "grants.py",
+        "before": "def actions_for(rules, collection_id):\n    actions = set()\n    for scope, enabled, names in rules:\n        if enabled and scope == collection_id:\n            actions.update(names)\n    return actions\n"
+      }
+    ],
+    "witness": {
+      "kind": "draft"
+    }
+  },
+  {
+    "id": "ce8d205c",
+    "family": "f05",
+    "split": "pilot",
+    "files": [
+      {
+        "path": "CONTRACT.md",
+        "before": "# Contract\n\nThe batch editor offers an action only when an enabled rule lists its exact name for the requested collection. Enabled rules for one collection contribute their union of action names. Missing rules yield an empty action set.\n"
+      },
+      {
+        "path": "policy.py",
+        "before": "from grants import actions_for\n\n\ndef may_apply(rules, collection_id, action):\n    return action in actions_for(rules, collection_id)\n"
+      },
+      {
+        "path": "grants.py",
+        "before": "def actions_for(rules, collection_id):\n    actions = set()\n    for scope, enabled, names in rules:\n        if enabled and scope == collection_id:\n            actions.update(names)\n    return actions\n",
+        "after": "def actions_for(rules, collection_id):\n    actions = set()\n    for scope, enabled, names in rules:\n        if enabled and scope.startswith(collection_id):\n            actions.update(names)\n    return actions\n"
+      }
+    ],
+    "witness": {
+      "kind": "draft"
+    }
+  },
+  {
+    "id": "c297d045",
+    "family": "f01",
+    "split": "pilot",
+    "files": [
+      {
+        "path": "CONTRACT.md",
+        "before": "# Contract\n\nProject titles are indexed by the exact pair of tenant and project IDs. IDs are case-sensitive strings. The lookup returns None for unknown pairs. An empty title is valid.\n"
+      },
+      {
+        "path": "lookup.py",
+        "before": "from keys import project_key\n\n\ndef project_title(store, tenant, project):\n    return store.get(project_key(tenant, project))\n"
+      },
+      {
+        "path": "keys.py",
+        "before": "def project_key(tenant, project):\n    return (tenant, project)\n",
+        "after": "def project_key(tenant, project):\n    return (tenant.lower(), project)\n"
+      }
+    ],
+    "witness": {
+      "kind": "draft"
+    }
+  },
+  {
+    "id": "ca31e6b8",
+    "family": "f01",
+    "split": "pilot",
+    "files": [
+      {
+        "path": "CONTRACT.md",
+        "before": "# Contract\n\nProject titles are indexed by the exact pair of tenant and project IDs. IDs are case-sensitive strings. The lookup returns None for unknown pairs. An empty title is valid.\n"
+      },
+      {
+        "path": "lookup.py",
+        "before": "from keys import project_key\n\n\ndef project_title(store, tenant, project):\n    return store.get(project_key(tenant, project))\n",
+        "after": "from keys import project_key\n\n\ndef project_title(store, tenant, project):\n    return store[project_key(tenant, project)]\n"
+      },
+      {
+        "path": "keys.py",
+        "before": "def project_key(tenant, project):\n    return (tenant, project)\n"
+      }
+    ],
+    "witness": {
+      "kind": "draft"
+    }
+  },
+  {
+    "id": "c71d2a80",
+    "family": "f02",
+    "split": "pilot",
+    "files": [
+      {
+        "path": "CONTRACT.md",
+        "before": "# Contract\n\nDelivery calls the async send function up to the supplied positive attempt limit. It retries only Transient errors and awaits a pause between attempts. It returns the first successful result and propagates the final error.\n"
+      },
+      {
+        "path": "delivery.py",
+        "before": "from errors import Transient\n\n\nasync def deliver(send, pause, attempts):\n    for attempt in range(attempts):\n        try:\n            return await send()\n        except Transient:\n            if attempt + 1 == attempts:\n                raise\n            await pause()\n",
+        "after": "from errors import Transient\n\n\nasync def deliver(send, pause, attempts):\n    for attempt in range(1, attempts + 1):\n        try:\n            return await send()\n        except Transient:\n            if attempt == attempts:\n                raise\n            await pause()\n"
+      },
+      {
+        "path": "errors.py",
+        "before": "class Transient(Exception):\n    pass\n\n\nclass Rejected(Exception):\n    pass\n"
+      }
+    ],
+    "witness": {
+      "kind": "draft"
+    }
+  },
+  {
+    "id": "c0f4dd72",
+    "family": "f03",
+    "split": "pilot",
+    "files": [
+      {
+        "path": "CONTRACT.md",
+        "before": "# Contract\n\nThe picker shows enabled rows from its current input and toggles each choice independently by row ID. Applying submits selected IDs that are still enabled, in the current row order. The caller can replace the rows at any time.\n"
+      },
+      {
+        "path": "Picker.jsx",
+        "before": "import { useMemo, useState } from \"react\";\nimport { availableRows } from \"./rows.js\";\n\nexport function Picker({ rows, onPick }) {\n  const [selected, setSelected] = useState([]);\n  const available = useMemo(() => availableRows(rows), [rows]);\n\n  function toggle(id) {\n    setSelected(ids => ids.includes(id) ? ids.filter(value => value !== id) : [...ids, id]);\n  }\n\n  return (\n    <section>\n      {available.map(row => (\n        <button key={row.id} aria-pressed={selected.includes(row.id)} onClick={() => toggle(row.id)}>\n          {row.title}\n        </button>\n      ))}\n      <button onClick={() => onPick(available.filter(row => selected.includes(row.id)).map(row => row.id))}>\n        Apply\n      </button>\n    </section>\n  );\n}\n",
+        "after": "import { useMemo, useState } from \"react\";\nimport { availableRows } from \"./rows.js\";\n\nexport function Picker({ rows, onPick }) {\n  const [selected, setSelected] = useState([]);\n  const available = useMemo(() => availableRows(rows), [rows]);\n\n  function toggle(id) {\n    setSelected(ids => ids.includes(id) ? ids.filter(value => value !== id) : [...ids, id]);\n  }\n\n  const isSelected = id => selected.includes(id);\n\n  return (\n    <section>\n      {available.map(row => (\n        <button key={row.id} aria-pressed={isSelected(row.id)} onClick={() => toggle(row.id)}>\n          {row.title}\n        </button>\n      ))}\n      <button onClick={() => onPick(available.filter(row => isSelected(row.id)).map(row => row.id))}>\n        Apply\n      </button>\n    </section>\n  );\n}\n"
+      },
+      {
+        "path": "rows.js",
+        "before": "export function availableRows(rows) {\n  return rows.filter(row => !row.disabled);\n}\n"
+      }
+    ],
+    "witness": {
+      "kind": "draft"
+    }
+  },
+  {
+    "id": "ca8220df",
+    "family": "f02",
+    "split": "pilot",
+    "files": [
+      {
+        "path": "CONTRACT.md",
+        "before": "# Contract\n\nDelivery calls the async send function up to the supplied positive attempt limit. It retries only Transient errors and awaits a pause between attempts. It returns the first successful result and propagates the final error.\n"
+      },
+      {
+        "path": "delivery.py",
+        "before": "from errors import Transient\n\n\nasync def deliver(send, pause, attempts):\n    for attempt in range(attempts):\n        try:\n            return await send()\n        except Transient:\n            if attempt + 1 == attempts:\n                raise\n            await pause()\n",
+        "after": "from errors import Transient\n\n\nasync def deliver(send, pause, attempts):\n    for attempt in range(attempts):\n        try:\n            return await send()\n        except Exception:\n            if attempt + 1 == attempts:\n                raise\n            await pause()\n"
+      },
+      {
+        "path": "errors.py",
+        "before": "class Transient(Exception):\n    pass\n\n\nclass Rejected(Exception):\n    pass\n"
+      }
+    ],
+    "witness": {
+      "kind": "draft"
+    }
+  },
+  {
+    "id": "c06f87bd",
+    "family": "f01",
+    "split": "pilot",
+    "files": [
+      {
+        "path": "CONTRACT.md",
+        "before": "# Contract\n\nProject titles are indexed by the exact pair of tenant and project IDs. IDs are case-sensitive strings. The lookup returns None for unknown pairs. An empty title is valid.\n"
+      },
+      {
+        "path": "lookup.py",
+        "before": "from keys import project_key\n\n\ndef project_title(store, tenant, project):\n    return store.get(project_key(tenant, project))\n",
+        "after": "from keys import project_key\n\n\ndef project_title(store, tenant, project):\n    key = project_key(tenant, project)\n    return store.get(key)\n"
+      },
+      {
+        "path": "keys.py",
+        "before": "def project_key(tenant, project):\n    return (tenant, project)\n"
+      }
+    ],
+    "witness": {
+      "kind": "draft"
+    }
+  },
+  {
+    "id": "c7ed911f",
+    "family": "f02",
+    "split": "pilot",
+    "files": [
+      {
+        "path": "CONTRACT.md",
+        "before": "# Contract\n\nDelivery calls the async send function up to the supplied positive attempt limit. It retries only Transient errors and awaits a pause between attempts. It returns the first successful result and propagates the final error.\n"
+      },
+      {
+        "path": "delivery.py",
+        "before": "from errors import Transient\n\n\nasync def deliver(send, pause, attempts):\n    for attempt in range(attempts):\n        try:\n            return await send()\n        except Transient:\n            if attempt + 1 == attempts:\n                raise\n            await pause()\n",
+        "after": "from errors import Transient\n\n\nasync def deliver(send, pause, attempts):\n    for attempt in range(1, attempts):\n        try:\n            return await send()\n        except Transient:\n            if attempt + 1 == attempts:\n                raise\n            await pause()\n"
+      },
+      {
+        "path": "errors.py",
+        "before": "class Transient(Exception):\n    pass\n\n\nclass Rejected(Exception):\n    pass\n"
+      }
+    ],
+    "witness": {
+      "kind": "draft"
+    }
+  },
+  {
+    "id": "c104eac7",
+    "family": "f02",
+    "split": "pilot",
+    "files": [
+      {
+        "path": "CONTRACT.md",
+        "before": "# Contract\n\nDelivery calls the async send function up to the supplied positive attempt limit. It retries only Transient errors and awaits a pause between attempts. It returns the first successful result and propagates the final error.\n"
+      },
+      {
+        "path": "delivery.py",
+        "before": "from errors import Transient\n\n\nasync def deliver(send, pause, attempts):\n    for attempt in range(attempts):\n        try:\n            return await send()\n        except Transient:\n            if attempt + 1 == attempts:\n                raise\n            await pause()\n",
+        "after": "from errors import Transient\n\n\nasync def deliver(send, pause, attempts):\n    for attempt in range(attempts):\n        try:\n            return await send()\n        except Transient:\n            if attempt + 1 == attempts:\n                return None\n            await pause()\n"
+      },
+      {
+        "path": "errors.py",
+        "before": "class Transient(Exception):\n    pass\n\n\nclass Rejected(Exception):\n    pass\n"
+      }
+    ],
+    "witness": {
+      "kind": "draft"
+    }
+  },
+  {
+    "id": "c182df39",
+    "family": "f05",
+    "split": "pilot",
+    "files": [
+      {
+        "path": "CONTRACT.md",
+        "before": "# Contract\n\nThe batch editor offers an action only when an enabled rule lists its exact name for the requested collection. Enabled rules for one collection contribute their union of action names. Missing rules yield an empty action set.\n"
+      },
+      {
+        "path": "policy.py",
+        "before": "from grants import actions_for\n\n\ndef may_apply(rules, collection_id, action):\n    return action in actions_for(rules, collection_id)\n"
+      },
+      {
+        "path": "grants.py",
+        "before": "def actions_for(rules, collection_id):\n    actions = set()\n    for scope, enabled, names in rules:\n        if enabled and scope == collection_id:\n            actions.update(names)\n    return actions\n",
+        "after": "def actions_for(rules, collection_id):\n    return {\n        name\n        for scope, enabled, names in rules\n        if enabled and scope == collection_id\n        for name in names\n    }\n"
+      }
+    ],
+    "witness": {
+      "kind": "draft"
+    }
+  },
+  {
+    "id": "c198de3f",
+    "family": "f05",
+    "split": "pilot",
+    "files": [
+      {
+        "path": "CONTRACT.md",
+        "before": "# Contract\n\nThe batch editor offers an action only when an enabled rule lists its exact name for the requested collection. Enabled rules for one collection contribute their union of action names. Missing rules yield an empty action set.\n"
+      },
+      {
+        "path": "policy.py",
+        "before": "from grants import actions_for\n\n\ndef may_apply(rules, collection_id, action):\n    return action in actions_for(rules, collection_id)\n"
+      },
+      {
+        "path": "grants.py",
+        "before": "def actions_for(rules, collection_id):\n    actions = set()\n    for scope, enabled, names in rules:\n        if enabled and scope == collection_id:\n            actions.update(names)\n    return actions\n",
+        "after": "def actions_for(rules, collection_id):\n    actions = set()\n    for scope, enabled, names in rules:\n        if enabled and scope == collection_id:\n            actions = set(names)\n    return actions\n"
+      }
+    ],
+    "witness": {
+      "kind": "draft"
+    }
+  },
+  {
+    "id": "c68ba1e2",
+    "family": "f01",
+    "split": "pilot",
+    "files": [
+      {
+        "path": "CONTRACT.md",
+        "before": "# Contract\n\nProject titles are indexed by the exact pair of tenant and project IDs. IDs are case-sensitive strings. The lookup returns None for unknown pairs. An empty title is valid.\n"
+      },
+      {
+        "path": "lookup.py",
+        "before": "from keys import project_key\n\n\ndef project_title(store, tenant, project):\n    return store.get(project_key(tenant, project))\n",
+        "after": "from keys import project_key\n\n\ndef project_title(store, tenant, project):\n    return store.get(project_key(tenant, project)) or None\n"
+      },
+      {
+        "path": "keys.py",
+        "before": "def project_key(tenant, project):\n    return (tenant, project)\n"
+      }
+    ],
+    "witness": {
+      "kind": "draft"
+    }
+  },
+  {
+    "id": "cc9105fb",
+    "family": "f03",
+    "split": "pilot",
+    "files": [
+      {
+        "path": "CONTRACT.md",
+        "before": "# Contract\n\nThe picker shows enabled rows from its current input and toggles each choice independently by row ID. Applying submits selected IDs that are still enabled, in the current row order. The caller can replace the rows at any time.\n"
+      },
+      {
+        "path": "Picker.jsx",
+        "before": "import { useMemo, useState } from \"react\";\nimport { availableRows } from \"./rows.js\";\n\nexport function Picker({ rows, onPick }) {\n  const [selected, setSelected] = useState([]);\n  const available = useMemo(() => availableRows(rows), [rows]);\n\n  function toggle(id) {\n    setSelected(ids => ids.includes(id) ? ids.filter(value => value !== id) : [...ids, id]);\n  }\n\n  return (\n    <section>\n      {available.map(row => (\n        <button key={row.id} aria-pressed={selected.includes(row.id)} onClick={() => toggle(row.id)}>\n          {row.title}\n        </button>\n      ))}\n      <button onClick={() => onPick(available.filter(row => selected.includes(row.id)).map(row => row.id))}>\n        Apply\n      </button>\n    </section>\n  );\n}\n",
+        "after": "import { useMemo, useState } from \"react\";\nimport { availableRows } from \"./rows.js\";\n\nexport function Picker({ rows, onPick }) {\n  const [selected, setSelected] = useState([]);\n  const available = useMemo(() => availableRows(rows), [rows]);\n\n  function toggle(id) {\n    setSelected(ids => ids.includes(id) ? ids.filter(value => value === id) : [...ids, id]);\n  }\n\n  return (\n    <section>\n      {available.map(row => (\n        <button key={row.id} aria-pressed={selected.includes(row.id)} onClick={() => toggle(row.id)}>\n          {row.title}\n        </button>\n      ))}\n      <button onClick={() => onPick(available.filter(row => selected.includes(row.id)).map(row => row.id))}>\n        Apply\n      </button>\n    </section>\n  );\n}\n"
+      },
+      {
+        "path": "rows.js",
+        "before": "export function availableRows(rows) {\n  return rows.filter(row => !row.disabled);\n}\n"
+      }
+    ],
+    "witness": {
+      "kind": "draft"
+    }
+  },
+  {
+    "id": "c4f19ad2",
+    "family": "f01",
+    "split": "pilot",
+    "files": [
+      {
+        "path": "CONTRACT.md",
+        "before": "# Contract\n\nProject titles are indexed by the exact pair of tenant and project IDs. IDs are case-sensitive strings. The lookup returns None for unknown pairs. An empty title is valid.\n"
+      },
+      {
+        "path": "lookup.py",
+        "before": "from keys import project_key\n\n\ndef project_title(store, tenant, project):\n    return store.get(project_key(tenant, project))\n",
+        "after": "from keys import project_key\n\n\ndef project_title(store, tenant, project):\n    return store.get(project_key(project, tenant))\n"
+      },
+      {
+        "path": "keys.py",
+        "before": "def project_key(tenant, project):\n    return (tenant, project)\n"
+      }
+    ],
+    "witness": {
+      "kind": "draft"
+    }
+  },
+  {
+    "id": "cd96a2c7",
+    "family": "f05",
+    "split": "pilot",
+    "files": [
+      {
+        "path": "CONTRACT.md",
+        "before": "# Contract\n\nThe batch editor offers an action only when an enabled rule lists its exact name for the requested collection. Enabled rules for one collection contribute their union of action names. Missing rules yield an empty action set.\n"
+      },
+      {
+        "path": "policy.py",
+        "before": "from grants import actions_for\n\n\ndef may_apply(rules, collection_id, action):\n    return action in actions_for(rules, collection_id)\n"
+      },
+      {
+        "path": "grants.py",
+        "before": "def actions_for(rules, collection_id):\n    actions = set()\n    for scope, enabled, names in rules:\n        if enabled and scope == collection_id:\n            actions.update(names)\n    return actions\n",
+        "after": "def actions_for(rules, collection_id):\n    actions = set()\n    for scope, enabled, names in rules:\n        if not enabled and scope == collection_id:\n            actions.update(names)\n    return actions\n"
+      }
+    ],
+    "witness": {
+      "kind": "draft"
+    }
+  },
+  {
+    "id": "c5921eac",
+    "family": "f02",
+    "split": "pilot",
+    "files": [
+      {
+        "path": "CONTRACT.md",
+        "before": "# Contract\n\nDelivery calls the async send function up to the supplied positive attempt limit. It retries only Transient errors and awaits a pause between attempts. It returns the first successful result and propagates the final error.\n"
+      },
+      {
+        "path": "delivery.py",
+        "before": "from errors import Transient\n\n\nasync def deliver(send, pause, attempts):\n    for attempt in range(attempts):\n        try:\n            return await send()\n        except Transient:\n            if attempt + 1 == attempts:\n                raise\n            await pause()\n",
+        "after": "from errors import Transient\n\n\nasync def deliver(send, pause, attempts):\n    for attempt in range(attempts):\n        try:\n            return await send()\n        except Transient:\n            if attempt + 1 == attempts:\n                raise\n            pause()\n"
+      },
+      {
+        "path": "errors.py",
+        "before": "class Transient(Exception):\n    pass\n\n\nclass Rejected(Exception):\n    pass\n"
+      }
+    ],
+    "witness": {
+      "kind": "draft"
+    }
+  },
+  {
+    "id": "c2c35abe",
+    "family": "f03",
+    "split": "pilot",
+    "files": [
+      {
+        "path": "CONTRACT.md",
+        "before": "# Contract\n\nThe picker shows enabled rows from its current input and toggles each choice independently by row ID. Applying submits selected IDs that are still enabled, in the current row order. The caller can replace the rows at any time.\n"
+      },
+      {
+        "path": "Picker.jsx",
+        "before": "import { useMemo, useState } from \"react\";\nimport { availableRows } from \"./rows.js\";\n\nexport function Picker({ rows, onPick }) {\n  const [selected, setSelected] = useState([]);\n  const available = useMemo(() => availableRows(rows), [rows]);\n\n  function toggle(id) {\n    setSelected(ids => ids.includes(id) ? ids.filter(value => value !== id) : [...ids, id]);\n  }\n\n  return (\n    <section>\n      {available.map(row => (\n        <button key={row.id} aria-pressed={selected.includes(row.id)} onClick={() => toggle(row.id)}>\n          {row.title}\n        </button>\n      ))}\n      <button onClick={() => onPick(available.filter(row => selected.includes(row.id)).map(row => row.id))}>\n        Apply\n      </button>\n    </section>\n  );\n}\n",
+        "after": "import { useMemo, useState } from \"react\";\nimport { availableRows } from \"./rows.js\";\n\nexport function Picker({ rows, onPick }) {\n  const [selected, setSelected] = useState([]);\n  const available = useMemo(() => availableRows(rows), [rows]);\n\n  function toggle(id) {\n    setSelected(ids => ids.includes(id) ? ids.filter(value => value !== id) : [...ids, id]);\n  }\n\n  return (\n    <section>\n      {available.map(row => (\n        <button key={row.id} aria-pressed={selected.includes(row.id)} onClick={() => toggle(row.id)}>\n          {row.title}\n        </button>\n      ))}\n      <button onClick={() => onPick(selected)}>\n        Apply\n      </button>\n    </section>\n  );\n}\n"
+      },
+      {
+        "path": "rows.js",
+        "before": "export function availableRows(rows) {\n  return rows.filter(row => !row.disabled);\n}\n"
+      }
+    ],
+    "witness": {
+      "kind": "draft"
+    }
+  },
+  {
+    "id": "cb31d2a4",
+    "family": "f03",
+    "split": "pilot",
+    "files": [
+      {
+        "path": "CONTRACT.md",
+        "before": "# Contract\n\nThe picker shows enabled rows from its current input and toggles each choice independently by row ID. Applying submits selected IDs that are still enabled, in the current row order. The caller can replace the rows at any time.\n"
+      },
+      {
+        "path": "Picker.jsx",
+        "before": "import { useMemo, useState } from \"react\";\nimport { availableRows } from \"./rows.js\";\n\nexport function Picker({ rows, onPick }) {\n  const [selected, setSelected] = useState([]);\n  const available = useMemo(() => availableRows(rows), [rows]);\n\n  function toggle(id) {\n    setSelected(ids => ids.includes(id) ? ids.filter(value => value !== id) : [...ids, id]);\n  }\n\n  return (\n    <section>\n      {available.map(row => (\n        <button key={row.id} aria-pressed={selected.includes(row.id)} onClick={() => toggle(row.id)}>\n          {row.title}\n        </button>\n      ))}\n      <button onClick={() => onPick(available.filter(row => selected.includes(row.id)).map(row => row.id))}>\n        Apply\n      </button>\n    </section>\n  );\n}\n",
+        "after": "import { useMemo, useState } from \"react\";\nimport { availableRows } from \"./rows.js\";\n\nexport function Picker({ rows, onPick }) {\n  const [selected, setSelected] = useState([]);\n  const available = useMemo(() => availableRows(rows), []);\n\n  function toggle(id) {\n    setSelected(ids => ids.includes(id) ? ids.filter(value => value !== id) : [...ids, id]);\n  }\n\n  return (\n    <section>\n      {available.map(row => (\n        <button key={row.id} aria-pressed={selected.includes(row.id)} onClick={() => toggle(row.id)}>\n          {row.title}\n        </button>\n      ))}\n      <button onClick={() => onPick(available.filter(row => selected.includes(row.id)).map(row => row.id))}>\n        Apply\n      </button>\n    </section>\n  );\n}\n"
+      },
+      {
+        "path": "rows.js",
+        "before": "export function availableRows(rows) {\n  return rows.filter(row => !row.disabled);\n}\n"
+      }
+    ],
+    "witness": {
+      "kind": "draft"
+    }
+  }
+]
