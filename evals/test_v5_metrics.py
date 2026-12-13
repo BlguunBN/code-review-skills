@@ -278,6 +278,9 @@ class MetricsTests(unittest.TestCase):
             },
         }]
         rows[2].update({"tp": 0, "fp": 91, "duplicates": 17, "localized": 0, "severity_recall": 0, "cross_file_recall": 0})
+        clean_full = next(index for index, item in enumerate(rows) if item["truth"] is None and item["arm"] == "full")
+        labels[clean_full]["decisions"] = [{"kind": "gate", "outcome": "blocked"}]
+        rows[clean_full]["false_blocks"] = 0
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "trial.json").write_text(json.dumps(trial_envelope(digest)), encoding="utf-8")
@@ -293,6 +296,9 @@ class MetricsTests(unittest.TestCase):
             self.assertEqual(full["precision"], 1)
             self.assertEqual(full["critical_recall"], 0.1)
             self.assertEqual(full["cross_file_recall"], 0.1)
+            self.assertEqual(full["clean_false_block_rate"], 1)
+            self.assertEqual(full["denominators"]["clean_controls"], 10)
+            self.assertEqual(full["denominators"]["clean_gate_outcomes"], 1)
 
 
 if __name__ == "__main__":
