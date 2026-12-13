@@ -13,7 +13,7 @@ STATUSES = ("complete", "timeout", "error", "incomplete")
 ATTEMPT_KINDS = ("initial", "retry", "challenge")
 MEASURES = ("input_tokens", "output_tokens", "cost_usd", "wall_seconds")
 IDENTITY_FIELDS = ("provider", "model", "revision", "effort", "tool_access")
-RESULT_FIELDS = {"case_id", "arm", "status", "candidate_sha256", "attempts", "identity", "response"}
+RESULT_FIELDS = {"case_id", "arm", "status", "candidate_sha256", "attempts", "identity", "prompt_sha256", "response"}
 FIXTURE_FIELDS = {*MEASURES, "fixture", "comparable"}
 
 
@@ -163,6 +163,9 @@ def _result_row(job: tuple[str, str], result: dict) -> tuple[dict, int]:
     if (set(result) - RESULT_FIELDS - {"fixture"} or result.get("fixture", False) is not False
             or result.get("status") not in STATUSES):
         raise ValueError("invalid result fields or status")
+    prompt_digest = result.get("prompt_sha256")
+    if not _digest(prompt_digest):
+        raise ValueError("measured result requires a valid prompt digest receipt")
     candidate = result.get("candidate_sha256")
     if candidate is not None and not _digest(candidate):
         raise ValueError("invalid candidate digest")
@@ -193,6 +196,7 @@ def _result_row(job: tuple[str, str], result: dict) -> tuple[dict, int]:
     return {
         **_empty_row(job, fixture=False),
         **result,
+        "prompt_sha256": prompt_digest,
         **totals,
         "attempts": [attempt.copy() for attempt in attempts],
         "wall_budget": _budget(subtotals["wall_seconds"], totals["wall_seconds"], WALL_LIMIT),

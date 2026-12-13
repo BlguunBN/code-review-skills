@@ -16,6 +16,7 @@ IDENTITY = {
     "effort": "medium",
     "tool_access": ["read"],
 }
+PROMPT_SHA256 = "c" * 64
 
 
 def receipt(
@@ -40,6 +41,7 @@ def result(job, *, candidate="a" * 64, status="complete", attempts=None):
         "status": status,
         "attempts": [receipt(status=status)] if attempts is None else attempts,
         "identity": deepcopy(IDENTITY),
+        "prompt_sha256": PROMPT_SHA256,
         "response": "",
     }
 
@@ -74,6 +76,7 @@ class TrialTests(unittest.TestCase):
         rows = ledger(jobs, results[::-1])
         self.assertEqual([(r["case_id"], r["arm"]) for r in rows], jobs)
         self.assertEqual([r["status"] for r in rows], states + ["missing", "missing"])
+        self.assertEqual(rows[0]["prompt_sha256"], PROMPT_SHA256)
         for field in ("input_tokens", "output_tokens", "cost_usd", "wall_seconds"):
             self.assertIsNone(rows[-1][field])
         self.assertFalse(rows[-1]["comparable"])
@@ -93,6 +96,8 @@ class TrialTests(unittest.TestCase):
             [{**first, "attempts": [receipt(cost=float("nan"))]}],
             [{**first, "candidate_sha256": "not a digest"}],
             [{**first, "identity": {**IDENTITY, "tool_access": ["read", "read"]}}],
+            [{key: value for key, value in first.items() if key != "prompt_sha256"}],
+            [{**first, "prompt_sha256": "invalid"}],
         ):
             with self.assertRaises(ValueError):
                 ledger(jobs, invalid)
@@ -112,6 +117,7 @@ class TrialTests(unittest.TestCase):
         self.assertEqual(len(rows), 6)
         self.assertEqual(rows[-1]["status"], "missing")
         self.assertEqual((rows[-1]["case_id"], rows[-1]["arm"]), jobs[-1])
+        self.assertEqual(rows[0]["prompt_sha256"], PROMPT_SHA256)
 
     def test_completion_requires_a_successful_final_review_attempt(self):
         jobs = assign(["c1"], 17)
@@ -207,6 +213,7 @@ class TrialTests(unittest.TestCase):
                 self.assertEqual(row["response"], "")
                 self.assertTrue(row["fixture"])
                 self.assertFalse(row["comparable"])
+                self.assertNotIn("prompt_sha256", row)
                 for field in ("input_tokens", "output_tokens", "wall_seconds", "cost_usd"):
                     self.assertEqual(row[field], 0)
 
