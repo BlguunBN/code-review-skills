@@ -1,10 +1,12 @@
 import json
 from collections import Counter
+import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from prepare_git_cases import git, prepare_cases
+from prepare_git_cases import git, prepare, prepare_cases
 
 
 def case(*paths, case_id="c1"):
@@ -23,6 +25,8 @@ class CorpusTests(unittest.TestCase):
             [case("C:/absolute")],
             [case("src/NUL.txt")],
             [case("src/NUL .txt")],
+            [case("src/CONIN$")],
+            [case("src/CONOUT$.txt")],
             [case(".git /config")],
             [case("GIT~1/config")],
             [case("one"), case("two")],
@@ -30,14 +34,12 @@ class CorpusTests(unittest.TestCase):
             [{"id": "c1", "files": [{"path": "x", "before": None, "after": None}]}],
             [{"id": "c1", "files": [{"path": "x", "before": b"bytes"}]}],
         ]
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            for cases in invalid_cases:
-                with self.subTest(cases=cases):
-                    output = root / "parent/run"
-                    with self.assertRaises(ValueError):
-                        prepare_cases(output, [case("valid.txt", case_id="c0"), *cases])
-                    self.assertEqual(list(root.iterdir()), [])
+        for cases in invalid_cases:
+            with self.subTest(cases=cases), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                with self.assertRaises(ValueError):
+                    prepare_cases(root / "parent/run", [case("valid.txt", case_id="c0"), *cases])
+                self.assertEqual(list(root.iterdir()), [])
 
     def test_preserves_existing_output(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -49,6 +51,59 @@ class CorpusTests(unittest.TestCase):
                 prepare_cases(output, [case("file.txt")])
             self.assertEqual(list(output.iterdir()), [sentinel])
             self.assertEqual(sentinel.read_text(encoding="utf-8"), "keep")
+
+    def test_rejects_destination_inside_source_checkout(self):
+        with tempfile.TemporaryDirectory() as directory:
+            checkout = Path(directory) / "checkout"
+            checkout.mkdir()
+            output = checkout / "output/run"
+            with patch("prepare_git_cases.ROOT", checkout / "evals"), self.assertRaises(ValueError):
+                prepare_cases(output, [case("file.txt")])
+            self.assertFalse(output.parent.exists())
+
+    def test_rejects_destination_through_symlink_to_source_checkout(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            checkout = root / "checkout"
+            checkout.mkdir()
+            link = root / "link"
+            try:
+                link.symlink_to(checkout, target_is_directory=True)
+            except OSError as exc:
+                if getattr(exc, "winerror", None) != 1314:
+                    raise
+                self.skipTest("Windows symlink creation requires additional privileges")
+            with patch("prepare_git_cases.ROOT", checkout / "evals"), self.assertRaises(ValueError):
+                prepare_cases(link / "output/run", [case("file.txt")])
+            self.assertFalse((checkout / "output").exists())
+
+    def test_legacy_prepare_allows_destination_inside_source_checkout(self):
+        with tempfile.TemporaryDirectory() as directory:
+            checkout = Path(directory) / "checkout"
+            fixture = checkout / "evals/fixtures/git-cases.json"
+            fixture.parent.mkdir(parents=True)
+            fixture.write_text(json.dumps([case("file.txt")]), encoding="utf-8")
+            output = checkout / "run"
+            with patch("prepare_git_cases.ROOT", checkout / "evals"):
+                manifest = prepare(output)
+            self.assertIn("c1", manifest)
+            self.assertTrue((output / "manifest.json").is_file())
+
+    def test_user_git_attributes_do_not_change_patch(self):
+        fixture = {"id": "c1", "files": [{"path": "file.txt", "before": "old\n", "after": "new\n"}]}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = root / "config"
+            attributes = config / "git/attributes"
+            attributes.parent.mkdir(parents=True)
+            with patch.dict(os.environ, {"HOME": str(root), "XDG_CONFIG_HOME": str(config)}):
+                first = prepare_cases(root / "one", [fixture])
+                attributes.write_text("*.txt binary\n", encoding="utf-8")
+                second = prepare_cases(root / "two", [fixture])
+            first_patch = (root / "one/c1/change.diff").read_bytes()
+            self.assertIn(b"-old\n+new\n", first_patch)
+            self.assertEqual(first_patch, (root / "two/c1/change.diff").read_bytes())
+            self.assertEqual(first, second)
 
     def test_deterministic_patch_and_neutral_history(self):
         fixture = case("CONTRACT.md")

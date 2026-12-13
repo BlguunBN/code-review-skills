@@ -11,13 +11,14 @@ import subprocess
 
 
 ROOT = Path(__file__).resolve().parent
-WINDOWS_DEVICES = re.compile(r"con|prn|aux|nul|com[0-9]|lpt[0-9]", re.IGNORECASE)
+WINDOWS_DEVICES = re.compile(r"con|conin\$|conout\$|prn|aux|nul|com[0-9]|lpt[0-9]", re.IGNORECASE)
 
 
 def git(repo, *args):
     timestamp = "2026-01-01T00:00:00Z"
     return subprocess.check_output(
         ["git", "-C", repo, "--literal-pathspecs", "-c", "core.autocrlf=false", "-c", "commit.gpgsign=false",
+         "-c", f"core.attributesFile={os.devnull}",
          "-c", "user.name=Review Fixture", "-c", "user.email=fixture@example.invalid",
          "-c", f"core.hooksPath={repo.parent / 'empty-hooks'}", *args],
         env={
@@ -71,7 +72,12 @@ def prepare_cases(destination: Path, cases: list[dict]) -> dict:
 
     Each file has text or null in `before`. An omitted `after` keeps it,
     text adds or replaces it, and null deletes it. Case metadata is operator-only.
+    The output must resolve outside the source checkout.
     """
+    return _prepare_cases(destination, cases, allow_in_checkout=False)
+
+
+def _prepare_cases(destination: Path, cases: list[dict], *, allow_in_checkout: bool) -> dict:
     if not isinstance(cases, list):
         raise ValueError("fixture cases must be a list")
     sources = {}
@@ -85,6 +91,8 @@ def prepare_cases(destination: Path, cases: list[dict]) -> dict:
     if destination.is_symlink():
         raise ValueError(f"fixture destination already exists: {destination}")
     destination = destination.resolve()
+    if not allow_in_checkout and destination.is_relative_to(ROOT.parent):
+        raise ValueError(f"fixture destination must be outside the source checkout: {destination}")
     try:
         destination.mkdir(mode=0o700, parents=True, exist_ok=False)
     except FileExistsError as exc:
@@ -131,7 +139,7 @@ def prepare_cases(destination: Path, cases: list[dict]) -> dict:
 
 def prepare(destination):
     cases = json.loads((ROOT / "fixtures/git-cases.json").read_text(encoding="utf-8"))
-    return prepare_cases(destination, cases)
+    return _prepare_cases(destination, cases, allow_in_checkout=True)
 
 
 if __name__ == "__main__":
