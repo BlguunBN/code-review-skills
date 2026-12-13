@@ -34,7 +34,8 @@ import review_findings as _findings
 import review_workspace as _workspace
 
 from review_findings import (  # noqa: E402,F401  re-exported for attest-report.py
-    PARSERS, SEVERITY_ORDER, STATE_RANK, dedupe, extract_coverage_paths, extract_coverage_records, generic_findings, occurrence_id,
+    PARSERS, SEVERITY_ORDER, STATE_RANK, dedupe, extract_coverage_paths, extract_coverage_records, generic_findings,
+    generic_parse, occurrence_id,
     load_json, make_finding, map_severity, merge_finding, parse_deepsec, parse_gitleaks,
     parse_openqodex, parse_osv, parse_semgrep, parse_zizmor, relpath, sha256_file, union_occurrences, write_json,
 )
@@ -366,7 +367,29 @@ def execute_scanner(check_id, tool_name, argv, parser, ctx):
             step.data["status_note"] = "zizmor reported findings by exit code but JSON had none"
     else:
         step.data["outcome"] = "failed"
-    return store_step(step, ctx["run_dir"], [log, out_json])
+    if tool_name == "supabase" and step.data.get("outcome") in ("passed", "findings"):
+        hook = ((ctx["config"].get("supabase") or {}).get("schema_identity_command"))
+        if hook:
+            hook_argv = [str(a).replace("{source}", str(source)).replace("{repo}", str(source))
+                         .replace("{raw}", str(out_json)) for a in hook]
+            hook_result = run_process(hook_argv, source, ctx["timeout"])
+            if hook_result["error"] or hook_result["exit_code"] != 0:
+                step.data["outcome"] = "error"
+                step.data["findings"] = []
+                step.data["status_note"] = "supabase schema identity hook failed"
+            else:
+                step.data["schema_identity_sha256"] = hashlib.sha256(hook_result["stdout"]).hexdigest()
+                schema_file = ctx["raw_dir"] / f"{check_id}.schema.txt"
+                schema_file.write_bytes(hook_result["stdout"])
+                step.data["schema_artifact"] = schema_file.name
+        else:
+            step.data["schema_identity"] = "unverified"
+            step.data["status_note"] = (step.data.get("status_note") or "") + "; schema identity unverified"
+    artifacts = [log, out_json]
+    schema_path = ctx["raw_dir"] / f"{check_id}.schema.txt"
+    if tool_name == "supabase" and schema_path.is_file():
+        artifacts.append(schema_path)
+    return store_step(step, ctx["run_dir"], artifacts)
 
 
 def scanner_command(check_id, ctx):
@@ -488,6 +511,14 @@ def discard_copy(ctx, target):
         shutil.rmtree(resolved, ignore_errors=True)
 
 
+def _job_error_step(kind, ctx, message):
+    step = Step(f"review:{kind}", kind, ctx["versions"].get(kind))
+    step.data["status_note"] = message
+    log = ctx["raw_dir"] / f"{kind}.log"
+    log.write_text(message + "\n", encoding="utf-8")
+    return store_step(step, ctx["run_dir"], [log])
+
+
 def run_ai_review(kind, ctx):
     job_source = None
     try:
@@ -496,13 +527,11 @@ def run_ai_review(kind, ctx):
         job_ctx = dict(ctx)
         job_ctx["source"] = job_source
         job_ctx["canonical"] = False
-        return _run_ai_review_inner(kind, job_ctx)
+        step = _run_ai_review_inner(kind, job_ctx)
+        _workspace.verify_workspace(ctx["repo"], ctx["plan"], job_source)
+        return step
     except (ValueError, OSError) as error:
-        step = Step(f"review:{kind}", kind, ctx["versions"].get(kind))
-        step.data["status_note"] = f"job workspace integrity check failed: {error}"
-        log = ctx["raw_dir"] / f"{kind}.log"
-        log.write_text(step.data["status_note"] + "\n", encoding="utf-8")
-        return store_step(step, ctx["run_dir"], [log])
+        return _job_error_step(kind, ctx, f"job workspace integrity check failed: {error}")
     finally:
         if job_source is not None:
             discard_copy(ctx, job_source)
@@ -552,14 +581,20 @@ def _run_ai_review_inner(kind, ctx):
     if data is None:
         step.data["status_note"] = f"{tool} output was not parseable JSON (exit {result['exit_code']})"
         return store_step(step, ctx["run_dir"], [log, raw])
+    partial_output = False
     try:
-        findings = generic_findings(data, source, kind)
+        findings, partial_output = generic_parse(data, source, kind, strict=False)
+        if partial_output:
+            require(bool(findings), f"{tool} reported partial output with no findings")
     except ValueError as error:
         step.data["status_note"] = f"{tool} output failed schema validation: {error}"
         return store_step(step, ctx["run_dir"], [log, raw])
     step.data["coverage_paths"] = sorted(set(extract_coverage_paths(data, source)) & set(ctx["plan"]["paths"]))
     step.data["coverage_records"] = [record for record in extract_coverage_records(data, source)
                                      if record["path"] in ctx["plan"]["paths"]]
+    if partial_output:
+        step.data["coverage_paths"] = []
+        step.data["coverage_records"] = []
     for key in ("base", "base_ref"):
         if isinstance(data, dict) and isinstance(data.get(key), str) and data[key] != plan_snapshot["base"]:
             step.data["status_note"] = f"{tool} output scope base does not match the trusted plan"
@@ -575,7 +610,11 @@ def _run_ai_review_inner(kind, ctx):
     step.data["raw_count"] = len(findings)
     step.data["findings"] = dedupe(findings)
     step.data["merged"] = step.data["raw_count"] - len(step.data["findings"])
-    if result["exit_code"] == 2 or (kind == "openqodex" and result["exit_code"] not in (0, 1)):
+    if partial_output:
+        step.data["partial"] = True
+        step.data["status_note"] = f"{tool} output was partial; findings preserved without coverage credit"
+        step.data["outcome"] = "findings"
+    elif result["exit_code"] == 2 or (kind == "openqodex" and result["exit_code"] not in (0, 1)):
         step.data["outcome"] = "error"
         step.data["findings"] = []
         step.data["status_note"] = f"{tool} exited {result['exit_code']}"
@@ -743,12 +782,26 @@ def ruleset_sha256s(config, repo, source):
 
 def do_run(args):
     run_dir = Path(args.run_dir).resolve()
-    run_dir.mkdir(parents=True, exist_ok=True)
-    (run_dir / "raw").mkdir(exist_ok=True)
     config_path = getattr(args, "config", None)
     repo_candidate = Path(args.repo).resolve()
+    if run_dir.is_relative_to(repo_candidate):
+        if getattr(args, "strict", False):
+            raise ValueError("strict execution requires the run directory outside the repository")
+        probe = subprocess.run(["git", "-C", str(repo_candidate), "check-ignore", "-q",
+                                run_dir.relative_to(repo_candidate).as_posix() + "/"],
+                               capture_output=True)
+        if probe.returncode != 0:
+            raise ValueError("run directory inside the repository must be gitignored "
+                             "(add it to .gitignore) or moved outside the repository")
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / "raw").mkdir(exist_ok=True)
+    if getattr(args, "strict", False) and not config_path and (repo_candidate / "reviewgate.json").is_file():
+        raise ValueError("strict execution requires an explicit operator --config; "
+                         "candidate reviewgate.json is not trusted")
+    config_source = "explicit" if config_path else "none"
     if not config_path and (repo_candidate / "reviewgate.json").is_file():
         config_path = str(repo_candidate / "reviewgate.json")
+        config_source = "candidate-proposed"
     config, _ = load_config(config_path)
     plan, code = do_plan(args, run_dir)
     if plan is None:
@@ -776,6 +829,9 @@ def do_run(args):
            "ruleset_sha256s": ruleset_sha256s(config, repo, source),
            "canonical": True, "verify_after": True}
     state = load_json(run_dir / "state.json")
+    state["config_sha256"] = config_sha256
+    state["config_source"] = config_source
+    state.pop("attestation_verified", None)
     notes = []
     for check_id in check_ids:
         existing = state["steps"].get(check_id)
@@ -975,6 +1031,7 @@ def do_ingest(args):
     state["reviews_ingested"].append({"record": record, "findings": findings})
     if args.role == "primary":
         record["reviewer"] = record["reviewer"] if args.reviewer != "host" else "host-ingested"
+    state.pop("attestation_verified", None)
     write_json(run_dir / "state.json", state)
     report, readiness = assemble(run_dir, args.registry)
     say(json.dumps({"verdict": readiness["verdict"], "blockers": readiness["blockers"], "gaps": readiness["gaps"]}, indent=2))
@@ -1014,6 +1071,7 @@ def do_triage(args):
     if not found:
         print(f"review: unknown finding {args.fingerprint}", file=sys.stderr)
         return 2
+    state.pop("attestation_verified", None)
     write_json(run_dir / "state.json", state)
     _report, readiness = assemble(run_dir, args.registry)
     say(json.dumps({"verdict": readiness["verdict"], "blockers": readiness["blockers"], "gaps": readiness["gaps"]}, indent=2))
@@ -1076,7 +1134,7 @@ def build_envelope(command, run_dir, extra=None):
     env = {"schema_version": 1, "command": command, "run_id": None, "snapshot_id": None,
            "plan_id": None, "mode": None, "risk": None, "verdict": None,
            "execution_status": "unknown", "required_checks": [], "completed_checks": [],
-           "missing_checks": [], "findings": 0, "coverage_gaps": [],
+           "missing_checks": [], "findings": 0, "finding_count": 0, "readiness": "unknown", "coverage_gaps": [],
            "evidence_references": [],
            "limitations": ["consistency-only unless strict attestation is supplied and verified",
                            "candidate-controlled executions are not trusted evidence"],
@@ -1099,6 +1157,23 @@ def build_envelope(command, run_dir, extra=None):
                                  if c not in steps or steps[c].get("outcome") == "error"]
         env["findings"] = len(report.get("findings", []))
         env["coverage_gaps"] = (state.get("last_readiness") or {}).get("gaps", [])
+        env["finding_count"] = env["findings"]
+        verified_flag = state.get("attestation_verified")
+        verified_ok = False
+        if isinstance(verified_flag, dict) and verified_flag.get("report_sha256"):
+            report_file = Path(run_dir) / "report.json"
+            if report_file.is_file():
+                verified_ok = hashlib.sha256(report_file.read_bytes()).hexdigest() == verified_flag["report_sha256"]
+        if env["verdict"] == "PASS" and verified_ok:
+            env["readiness"] = "verified_pass"
+        elif env["verdict"] == "PASS" and plan.get("strict"):
+            env["readiness"] = "pending_attestation"
+        elif env["verdict"] == "PASS":
+            env["readiness"] = "consistency_pass"
+        elif env["verdict"] == "FAIL":
+            env["readiness"] = "failed"
+        elif env["verdict"] == "INCOMPLETE":
+            env["readiness"] = "incomplete"
         env["evidence_references"] = sorted({a["reference"] for v in steps.values()
                                              for a in v.get("artifacts", [])})
         env["execution_status"] = "complete" if report else "partial" if steps else "unknown"
@@ -1118,9 +1193,17 @@ def build_envelope(command, run_dir, extra=None):
 def _config_for(args):
     config_path = getattr(args, "config", None)
     repo_candidate = Path(getattr(args, "repo", ".") or ".").resolve()
+    candidate = False
     if not config_path and (repo_candidate / "reviewgate.json").is_file():
         config_path = str(repo_candidate / "reviewgate.json")
-    return load_config(config_path)
+        candidate = True
+    config, repo = load_config(config_path)
+    if candidate and os.environ.get("REVIEWGATE_ALLOW_CANDIDATE_CONFIG") != "1":
+        # Candidate-controlled config must never pin executables that
+        # diagnostic commands (doctor, preflight) would probe and run.
+        config = dict(config)
+        config.pop("executables", None)
+    return config, repo
 
 
 def do_doctor(args):
@@ -1298,7 +1381,45 @@ def dispatch(args):
         return do_run(args)
     if command == "pre-pr":
         args.strict = True
-        return do_run(args)
+        code = do_run(args)
+        if code != 0:
+            return code
+        if not getattr(args, "attestation", None):
+            say("pre-pr: review complete but attestation pending; strict PASS not granted")
+            return 1
+        attestation_sha = getattr(args, "attestation_sha256", None)
+        if not attestation_sha:
+            print("pre-pr: --attestation-sha256 pin required; refusing to self-pin the attestation file",
+                  file=sys.stderr)
+            return 2
+        argv = [sys.executable, str(VERIFIER), "verify", "--repo", str(args.repo), *plan_args(args),
+                str(Path(args.run_dir) / "report.json"), "--attestation", str(args.attestation),
+                "--attestation-sha256", attestation_sha]
+        if getattr(args, "registry", None):
+            argv += ["--registry", str(args.registry)]
+        if getattr(args, "registry_sha256", None):
+            argv += ["--registry-sha256", args.registry_sha256]
+        require_hmac = bool(getattr(args, "require_attestation_hmac", False))
+        if not require_hmac:
+            try:
+                require_hmac = bool(json.loads(Path(args.attestation).read_text(encoding="utf-8")).get("provenance_hmac"))
+            except (OSError, ValueError):
+                require_hmac = False
+        if require_hmac:
+            argv += ["--require-attestation-hmac"]
+        if getattr(args, "attestation_key_env", None):
+            argv += ["--attestation-key-env", args.attestation_key_env]
+        result = subprocess.run(argv, capture_output=True, text=True)
+        print(result.stderr, end="", file=sys.stderr)
+        if result.returncode == 0:
+            state_path = Path(args.run_dir) / "state.json"
+            state = load_json(state_path)
+            report_file = Path(args.run_dir) / "report.json"
+            state["attestation_verified"] = {
+                "report_sha256": hashlib.sha256(report_file.read_bytes()).hexdigest(),
+                "attestation_sha256": attestation_sha}
+            write_json(state_path, state)
+        return result.returncode
     if command == "audit":
         if not getattr(args, "base", None):
             result = subprocess.run(["git", "-C", str(args.repo), "rev-list", "--max-parents=0", "HEAD"],
@@ -1378,6 +1499,11 @@ def main():
         sub.add_argument("--json", action="store_true")
         if alias == "review":
             sub.add_argument("--mode", choices=("fast", "standard", "deep"))
+        if alias == "pre-pr":
+            sub.add_argument("--attestation")
+            sub.add_argument("--attestation-sha256")
+            sub.add_argument("--require-attestation-hmac", action="store_true")
+            sub.add_argument("--attestation-key-env")
     asm = commands.add_parser("assemble")
     asm.add_argument("--run-dir", required=True)
     asm.add_argument("--registry")

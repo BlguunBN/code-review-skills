@@ -153,5 +153,98 @@ class CliV4Tests(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
 
 
+    def test_pre_pr_pending_attestation_then_verified(self):
+        self.write("README.md", "candidate\n")
+        sha = hashlib.sha256(self.policy.read_bytes()).hexdigest()
+        strict_run = self.cli("run", "--repo", self.repo, "--run-dir", self.run_dir,
+                              "--profile", self.policy, "--policy-sha256", sha,
+                              "--config", self.config_path, "--strict")
+        self.assertIn(strict_run.returncode, (0, 1), strict_run.stderr)
+        plan = json.loads((self.run_dir / "plan.json").read_text(encoding="utf-8"))
+        primary_raw = self.run_dir / "raw" / "primary.json"
+        primary_raw.write_text("{}\n", encoding="utf-8", newline="\n")
+        payload = {"snapshot_id": plan["snapshot_id"], "plan_id": plan["plan_id"],
+                   "evidence": "Fixture primary review.", "coverage_paths": plan["paths"],
+                   "execution": {"reference": "primary/run-1", "tool": "host",
+                                 "tool_version": "fixture-1", "outcome": "passed", "exit_code": 0,
+                                 "artifacts": [{"reference": "raw/primary.json",
+                                                "sha256": hashlib.sha256(primary_raw.read_bytes()).hexdigest()}]}}
+        payload_path = self.root / "ingest.json"
+        payload_path.write_text(json.dumps(payload), encoding="utf-8", newline="\n")
+        ingested = self.cli("ingest-review", "--run-dir", self.run_dir, "--reviewer", "host",
+                            "--role", "primary", "--file", str(payload_path))
+        self.assertEqual(ingested.returncode, 0, ingested.stderr)
+        attestation = self.root / "attestation.json"
+        attester = ROOT / "skills" / "code-quality-gate" / "scripts" / "attest-report.py"
+        attested = subprocess.run([sys.executable, str(attester), str(self.run_dir / "report.json"),
+                                   "--run-dir", self.run_dir, "--repo", self.repo,
+                                   "--issuer", "Fixture operator", "--output", str(attestation),
+                                   "--accept-unvalidated", "primary/run-1"],
+                                  cwd=self.repo, capture_output=True, text=True)
+        self.assertEqual(attested.returncode, 0, attested.stderr)
+        pending = self.cli("pre-pr", "--repo", self.repo, "--run-dir", self.run_dir,
+                           "--profile", self.policy, "--policy-sha256", sha,
+                           "--config", self.config_path, "--json")
+        self.assertEqual(pending.returncode, 1, pending.stderr)
+        self.assertEqual(json.loads(pending.stdout)["readiness"], "pending_attestation")
+        unpinned = self.cli("pre-pr", "--repo", self.repo, "--run-dir", self.run_dir,
+                            "--profile", self.policy, "--policy-sha256", sha,
+                            "--config", self.config_path, "--attestation", attestation, "--json")
+        self.assertEqual(unpinned.returncode, 2, unpinned.stderr)
+        attestation_sha = hashlib.sha256(attestation.read_bytes()).hexdigest()
+        verified = self.cli("pre-pr", "--repo", self.repo, "--run-dir", self.run_dir,
+                            "--profile", self.policy, "--policy-sha256", sha,
+                            "--config", self.config_path, "--attestation", attestation,
+                            "--attestation-sha256", attestation_sha, "--json")
+        self.assertEqual(verified.returncode, 0, verified.stderr)
+        self.assertEqual(json.loads(verified.stdout)["readiness"], "verified_pass")
+
+    def test_forged_attestation_flag_does_not_yield_verified_pass(self):
+        self.run_clean()
+        state_path = self.run_dir / "state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        state["attestation_verified"] = True
+        state_path.write_text(json.dumps(state), encoding="utf-8", newline="\n")
+        status = self.cli("status", "--run-dir", self.run_dir, "--json")
+        self.assertIn(status.returncode, (0, 1), status.stderr)
+        self.assertEqual(json.loads(status.stdout)["readiness"], "incomplete")
+
+    def test_json_envelopes_match_response_schema(self):
+        self.write("README.md", "candidate\n")
+        schema = json.loads((ROOT / "skills" / "code-quality-gate" / "schemas" / "cli-response.json").read_text(encoding="utf-8"))
+        required = set(schema["required"])
+        allowed = set(schema["properties"])
+        self.run_clean()
+        results = [
+            self.cli("doctor", "--repo", self.repo, "--json"),
+            self.cli("preflight", "--repo", self.repo, "--json"),
+            self.cli("status", "--run-dir", self.run_dir, "--json"),
+            self.cli("findings", "--run-dir", self.run_dir, "--json"),
+            self.cli("report", "--run-dir", self.run_dir, "--format", "json", "--json"),
+            self.cli("verify", "--run-dir", self.run_dir, "--repo", self.repo,
+                     "--profile", self.policy, "--json"),
+        ]
+        for result in results:
+            envelope = json.loads(result.stdout)
+            self.assertTrue(required <= set(envelope), envelope)
+            self.assertTrue(set(envelope) <= allowed, set(envelope) - allowed)
+            self.assertIsInstance(envelope["required_checks"], list)
+            self.assertIsInstance(envelope["findings"], int)
+            self.assertEqual(envelope["finding_count"], envelope["findings"])
+            self.assertIn(envelope["readiness"], schema["properties"]["readiness"]["enum"])
+
+    def test_in_repo_run_dir_must_be_gitignored(self):
+        self.write("README.md", "candidate\n")
+        inside = self.repo / "run"
+        rejected = self.cli("run", "--repo", self.repo, "--run-dir", inside,
+                            "--profile", self.policy, "--config", self.config_path)
+        self.assertEqual(rejected.returncode, 2, rejected.stderr)
+        self.assertIn("gitignored", rejected.stderr)
+        (self.repo / ".gitignore").write_text("run/\n", encoding="utf-8", newline="\n")
+        allowed = self.cli("run", "--repo", self.repo, "--run-dir", inside,
+                           "--profile", self.policy, "--config", self.config_path)
+        self.assertIn(allowed.returncode, (0, 1), allowed.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

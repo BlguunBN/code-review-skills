@@ -38,11 +38,13 @@ class RealIntegrationTests(unittest.TestCase):
         git(repo, "commit", "--quiet", "-m", "seed")
         return tmp, repo
 
-    def run_gate(self, repo, required, executables):
+    def run_gate(self, repo, required, executables, extra_config=None):
         run_dir = repo.parent / "run"
         config = repo.parent / "config.json"
         policy = repo.parent / "policy.json"
-        config.write_text(json.dumps({"executables": executables}), encoding="utf-8")
+        merged = {"executables": executables}
+        merged.update(extra_config or {})
+        config.write_text(json.dumps(merged), encoding="utf-8")
         policy.write_text(json.dumps({"version": 1, "required_checks": required}), encoding="utf-8")
         base = subprocess.run(["git", "-C", str(repo), "rev-list", "--max-parents=0", "HEAD"],
                               capture_output=True, text=True, check=True).stdout.strip()
@@ -74,6 +76,34 @@ class RealIntegrationTests(unittest.TestCase):
         # a findings outcome or an honest error outcome is acceptable here.
         # A silent passed outcome on a vulnerable pin would not be.
         self.assertIn(step["outcome"], ("findings", "error", "failed"))
+
+    @unittest.skipUnless(shutil.which("zizmor"), "zizmor not installed")
+    def test_real_zizmor_flags_template_injection(self):
+        _tmp, repo = self.make_repo("print('hello')\n")
+        workflow = repo / ".github" / "workflows" / "bad.yml"
+        workflow.parent.mkdir(parents=True)
+        workflow.write_text("name: t\non: issues\njobs:\n  a:\n    runs-on: ubuntu-latest\n"
+                            "    steps:\n      - run: echo ${{ github.event.issue.title }}\n",
+                            encoding="utf-8")
+        git(repo, "add", ".")
+        git(repo, "commit", "--quiet", "-m", "workflow")
+        _result, state = self.run_gate(repo, ["workflow-analysis"], {"zizmor": shutil.which("zizmor")})
+        step = state["steps"]["workflow-analysis"]
+        self.assertEqual(step["outcome"], "findings")
+        self.assertTrue(step["findings"])
+
+    @unittest.skipUnless(shutil.which("semgrep"), "semgrep not installed")
+    def test_real_semgrep_with_local_rule(self):
+        _tmp, repo = self.make_repo("value = eval(input())\n")
+        rule = repo.parent / "rules.yml"
+        rule.write_text("rules:\n  - id: no-eval\n    languages: [python]\n"
+                        "    severity: ERROR\n    message: eval is forbidden\n    pattern: eval(...)\n", encoding="utf-8")
+        _result, state = self.run_gate(repo, ["static-source-analysis"],
+                                       {"semgrep": shutil.which("semgrep")},
+                                       {"semgrep": {"config": str(rule)}})
+        step = state["steps"]["static-source-analysis"]
+        self.assertEqual(step["outcome"], "findings")
+        self.assertTrue(step["findings"])
 
 
 if __name__ == "__main__":

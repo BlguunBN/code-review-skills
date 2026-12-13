@@ -45,7 +45,7 @@ For a strict verdict, an operator outside the implementation agent runs [`script
 
 ## V4 agent-native CLI
 
-Install the `reviewgate` command from the checkout. Editable install keeps the skill scripts reachable.
+Install the `reviewgate` command from the checkout. A wheel install (`pip install .`) is supported and bundles the skill scripts as data files under the install prefix. An editable install (`pip install -e .`) also works and keeps the skill scripts reachable from the checkout. Direct Python invocation of the scripts also works.
 
 ```powershell
 pip install -e .

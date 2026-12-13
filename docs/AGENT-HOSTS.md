@@ -11,7 +11,7 @@ The skills are plain folders with a `SKILL.md` each. Any host that loads skill f
 | Claude Code | UNVERIFIED | UNVERIFIED | UNVERIFIED | Not checked this session |
 | Antigravity | UNVERIFIED | UNVERIFIED | UNVERIFIED | Not checked this session |
 | Direct Python CLI | `python skills/code-quality-gate/scripts/review.py` | Subcommands listed by `--help` | N/A | VERIFIED locally this session |
-| `reviewgate` launcher | `pip install -e .` then `reviewgate` | Same subcommands | N/A | VERIFIED locally this session |
+| `reviewgate` launcher | `pip install .` (wheel bundles skill assets as data files) or `pip install -e .`, then `reviewgate` | Same subcommands | N/A | VERIFIED locally this session (installed-wheel doctor smoke outside the checkout) |
 
 UNVERIFIED means the behavior was not exercised in this release session. Verify discovery paths against your installed host version before documenting them for a team.
 

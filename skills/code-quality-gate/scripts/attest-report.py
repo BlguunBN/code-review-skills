@@ -74,6 +74,15 @@ def main(argv=None):
     parser.add_argument("--accept-state", action="append", default=[],
                         metavar="FINGERPRINT",
                         help="finding fingerprint whose triaged state (resolved/refuted/confirmed) the operator accepts")
+    parser.add_argument("--accept-occurrence-state", action="append", default=[],
+                        metavar="FP:SOURCE:LINE:STATE",
+                        help="occurrence disposition approval FP:SOURCE:LINE:STATE (or FP:NATIVE_ID:STATE)")
+    parser.add_argument("--require-explicit-config", action="store_true",
+                        help="fail unless state recorded an explicit operator --config")
+    parser.add_argument("--allow-candidate-config", action="store_true",
+                        help="operator override for --require-explicit-config; audited via --override-log")
+    parser.add_argument("--require-schema-identity", action="store_true",
+                        help="require a verified schema identity for database-policy-tests executions")
     parser.add_argument("--require-provenance", action="store_true",
                         help="add provenance_hmac using the key from --provenance-key-env")
     parser.add_argument("--provenance-key-env", default="GATE_ATTESTATION_KEY",
@@ -104,6 +113,9 @@ def main(argv=None):
     findings = {item["fingerprint"]: item for item in report.get("findings", [])}
     accepted = set(args.accept_unvalidated)
     accept_state = set(args.accept_state)
+    accept_occurrence = list(args.accept_occurrence_state)
+    remaining_occurrence_accepts = list(accept_occurrence)
+    matched_occurrences = set()
     trusted_reviewers = None
     if args.trusted_reviewers:
         trusted_reviewers = json.loads(Path(args.trusted_reviewers).read_text(encoding="utf-8"))
@@ -126,7 +138,8 @@ def main(argv=None):
             tool_parser = review.PARSERS.get(tool)
             check_id = entry.get("id") or (f"review:{entry.get('reviewer')}" if section == "reviews" else None)
             mapped = review.CHECK_TO_TOOL.get(check_id) if check_id else None
-            parser_backed = bool(tool_parser or mapped)
+            mapped_parser = review.PARSERS.get(mapped) if mapped else None
+            parser_backed = bool(tool_parser or mapped_parser)
             if parser_backed and reference in accepted:
                 fail(f"{reference} is parser-backed; --accept-unvalidated does not apply to it")
             if parser_backed:
@@ -170,6 +183,24 @@ def main(argv=None):
                             fail(f"{reference} finding {fingerprint} severity/category differ from raw evidence")
                         if occurrence_set(recorded) != occurrence_set(expected):
                             fail(f"{reference} finding {fingerprint} occurrences differ from raw evidence")
+                        for occurrence in recorded.get("occurrences", []):
+                            occ_state = occurrence.get("state")
+                            if occ_state and occ_state != "unverified":
+                                key = f"{fingerprint}:{occurrence.get('source')}:{occurrence.get('line')}:{occ_state}"
+                                native_id = occurrence.get("native_id") or ""
+                                native_key = f"{fingerprint}:{native_id}:{occ_state}" if native_id else None
+                                consumed = None
+                                for candidate in (key, native_key):
+                                    if candidate and candidate in remaining_occurrence_accepts:
+                                        remaining_occurrence_accepts.remove(candidate)
+                                        consumed = candidate
+                                        break
+                                if consumed:
+                                    matched_occurrences.add(consumed)
+                                else:
+                                    fail(f"{reference} finding {fingerprint} occurrence "
+                                         f"{occurrence.get('source')}:{occurrence.get('line')} state differs from raw "
+                                         f"evidence; pass --accept-occurrence-state {key} only on operator trust")
                         if recorded.get("state") != expected["state"] and fingerprint not in accept_state:
                             fail(f"{reference} finding {fingerprint} state differs from raw evidence; "
                                  f"pass --accept-state {fingerprint} only on operator trust")
@@ -207,12 +238,51 @@ def main(argv=None):
                      f"only on operator trust, or provide a parser for it")
             verified.append(reference)
 
+    if args.require_explicit_config:
+        state = json.loads((run_dir / "state.json").read_text(encoding="utf-8"))
+        if state.get("config_source") != "explicit" and not args.allow_candidate_config:
+            fail("run was not produced with an explicit operator --config; "
+                 "pass --allow-candidate-config only on operator trust")
+
+    if args.require_schema_identity:
+        state = json.loads((run_dir / "state.json").read_text(encoding="utf-8"))
+        steps = state.get("steps", {})
+        found_policy_execution = False
+        for entry in report.get("checks", []) + report.get("reviews", []):
+            execution = entry.get("execution") or {}
+            check_id = execution.get("reference", "").split("/")[0]
+            if check_id.startswith("database-policy-tests"):
+                found_policy_execution = True
+                step = steps.get(check_id) or {}
+                identity = step.get("schema_identity_sha256") or ""
+                if not (len(identity) == 64 and all(c in "0123456789abcdef" for c in identity)):
+                    fail(f"{execution.get('reference')} has no verified schema identity; "
+                         f"configure supabase.schema_identity_command")
+                schema_artifacts = [a for a in execution.get("artifacts", [])
+                                    if a.get("reference", "").endswith(".schema.txt")]
+                if not schema_artifacts:
+                    fail(f"{execution.get('reference')} has no schema identity artifact; "
+                         f"the recorded identity is not bound to raw evidence")
+                for artifact in schema_artifacts:
+                    path = confined_artifact(run_dir, artifact["reference"])
+                    if not path.is_file():
+                        fail(f"{execution.get('reference')} schema artifact {artifact['reference']} is missing")
+                    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+                    if digest != artifact["sha256"] or digest != identity:
+                        fail(f"{execution.get('reference')} schema identity does not match its artifact")
+        if not found_policy_execution:
+            fail("--require-schema-identity set but the report has no database-policy-tests execution")
+
+    if remaining_occurrence_accepts:
+        fail(f"unmatched --accept-occurrence-state entries: {sorted(remaining_occurrence_accepts)}")
+
     if args.override_log:
         log_path = Path(args.override_log)
         log_path.parent.mkdir(parents=True, exist_ok=True)
         report_sha = hashlib.sha256(report_bytes).hexdigest()
         records = ([{"kind": "accept_unvalidated", "reference": ref} for ref in sorted(accepted & set(verified))]
-                   + [{"kind": "accept_state", "fingerprint": fp} for fp in sorted(accept_state & set(findings))])
+                   + [{"kind": "accept_state", "fingerprint": fp} for fp in sorted(accept_state & set(findings))]
+                   + [{"kind": "accept_occurrence_state", "occurrence": key} for key in sorted(matched_occurrences)])
         with log_path.open("a", encoding="utf-8") as handle:
             for record in records:
                 handle.write(json.dumps({**record, "issuer": args.issuer, "plan_id": plan["plan_id"],

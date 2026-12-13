@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "code-review-skills"
-version = "4.0.0"
+version = "4.1.0"
 description = "Skill-native, local-first executable code review gate"
 requires-python = ">=3.11"
 dependencies = []
@@ -14,3 +14,59 @@ reviewgate = "reviewgate:main"
 
 [tool.setuptools]
 py-modules = ["reviewgate"]
+[tool.setuptools.data-files]
+"share/reviewgate/skills/code-quality-gate" = [
+    "skills/code-quality-gate/SKILL.md",
+]
+"share/reviewgate/skills/code-quality-gate/references" = [
+    "skills/code-quality-gate/references/deepsec.md",
+    "skills/code-quality-gate/references/independent-review.md",
+    "skills/code-quality-gate/references/pre-pr-gate.md",
+    "skills/code-quality-gate/references/review-protocol.md",
+    "skills/code-quality-gate/references/security-review.md",
+    "skills/code-quality-gate/references/supabase-postgres-security.md",
+    "skills/code-quality-gate/references/tool-routing.md",
+]
+"share/reviewgate/skills/code-quality-gate/references/examples" = [
+    "skills/code-quality-gate/references/examples/review-policy.json",
+    "skills/code-quality-gate/references/examples/review-report.json",
+]
+"share/reviewgate/skills/code-quality-gate/references/examples/profiles" = [
+    "skills/code-quality-gate/references/examples/profiles/generic.json",
+    "skills/code-quality-gate/references/examples/profiles/multi-tenant.json",
+    "skills/code-quality-gate/references/examples/profiles/python.json",
+    "skills/code-quality-gate/references/examples/profiles/supabase.json",
+    "skills/code-quality-gate/references/examples/profiles/typescript-react.json",
+]
+"share/reviewgate/skills/code-quality-gate/references/security" = [
+    "skills/code-quality-gate/references/security/api-security.md",
+    "skills/code-quality-gate/references/security/multi-tenant.md",
+    "skills/code-quality-gate/references/security/supabase.md",
+    "skills/code-quality-gate/references/security/supply-chain.md",
+    "skills/code-quality-gate/references/security/typescript-react.md",
+]
+"share/reviewgate/skills/code-quality-gate/schemas" = [
+    "skills/code-quality-gate/schemas/cli-response.json",
+    "skills/code-quality-gate/schemas/review-report.json",
+]
+"share/reviewgate/skills/code-quality-gate/scripts" = [
+    "skills/code-quality-gate/scripts/attest-report.py",
+    "skills/code-quality-gate/scripts/review.py",
+    "skills/code-quality-gate/scripts/review_findings.py",
+    "skills/code-quality-gate/scripts/review_workspace.py",
+    "skills/code-quality-gate/scripts/verify-report.py",
+]
+"share/reviewgate/skills/code-review" = [
+    "skills/code-review/SKILL.md",
+]
+"share/reviewgate/skills/code-review/agents" = [
+    "skills/code-review/agents/openai.yaml",
+]
+"share/reviewgate/skills/codebase-design" = [
+    "skills/codebase-design/DEEPENING.md",
+    "skills/codebase-design/DESIGN-IT-TWICE.md",
+    "skills/codebase-design/SKILL.md",
+]
+"share/reviewgate/skills/codebase-design/agents" = [
+    "skills/codebase-design/agents/openai.yaml",
+]

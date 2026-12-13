@@ -75,6 +75,9 @@ if mode == "records_omitted":
 if mode == "records_reviewed":
     payload["coverage_records"] = [
         {"path": "auth/policy.ts", "boundary": "authorization", "status": "reviewed"}]
+if mode == "partial":
+    payload = {"status": "incomplete", "findings": [
+        {"rule": "partial-rule", "path": "auth/policy.ts", "title": "Partial finding", "severity": "high"}]}
 json.dump(payload, open(out, "w"))
 raise SystemExit(0)
 """
@@ -624,7 +627,7 @@ raise SystemExit(0)
         self.assertFalse((self.run_dir / "workspace" / "pwned-oq.txt").exists())
         steps = json.loads(result.stdout)["steps"]
         self.assertIn("review:openqodex", steps)
-        self.assertNotEqual(steps["review:openqodex"]["outcome"], "error")
+        self.assertEqual(steps["review:openqodex"]["outcome"], "error")
 
     def test_omitted_boundary_record_blocks_independent_credit(self):
         self.write("auth/policy.ts", "export const canRead = true\n")
@@ -709,6 +712,81 @@ raise SystemExit(0)
         migration.write_text("select 2;\n", encoding="utf-8", newline="\n")
         after = module.ruleset_sha256s({}, self.repo, source)
         self.assertNotEqual(before.get("supabase"), after.get("supabase"))
+
+
+    def test_strict_run_rejects_candidate_reviewgate_config(self):
+        self.write("README.md", "candidate\n")
+        (self.repo / "reviewgate.json").write_text('{"commands": {}}', encoding="utf-8", newline="\n")
+        sha = hashlib.sha256(self.policy.read_bytes()).hexdigest()
+        result = self.cli("run", "--repo", self.repo, "--run-dir", self.run_dir,
+                          "--profile", self.policy, "--strict", "--policy-sha256", sha)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("candidate reviewgate.json is not trusted", result.stderr + result.stdout)
+
+    def test_occurrence_state_requires_attester_acceptance(self):
+        self.write("README.md", "candidate\n")
+        self.run_cli()
+        report = self.report()
+        finding = next(f for f in report["findings"] if f["rule"] == "gitleaks:fake-secret")
+        fp = finding["fingerprint"]
+        triaged = self.cli("triage", "--run-dir", self.run_dir, "--fingerprint", fp,
+                           "--occurrence", "gitleaks:3", "--state", "refuted",
+                           "--reason", "Fixture occurrence refuted.")
+        self.assertIn(triaged.returncode, (0, 1), triaged.stderr)
+        refused = self.attest()
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("state differs", refused.stderr)
+        override_log = self.root / "override-log.jsonl"
+        accepted = self.attest("--accept-occurrence-state", f"{fp}:gitleaks:3:refuted",
+                               "--override-log", str(override_log))
+        self.assertEqual(accepted.returncode, 0, accepted.stderr)
+        self.assertIn("accept_occurrence_state", override_log.read_text(encoding="utf-8"))
+
+    def test_supabase_schema_identity_hook_binds_step(self):
+        self.policy.write_text(json.dumps({
+            "version": 1, "required_checks": ["database-policy-tests"]}), encoding="utf-8")
+        identity = self.bin / "fake_identity.py"
+        identity.write_text("import sys\nprint('schema-v1')\n", encoding="utf-8", newline="\n")
+        config = self.config()
+        data = json.loads(config.read_text(encoding="utf-8"))
+        data["executables"]["supabase"] = [sys.executable, str(self.bin / "fake_supabase.py")]
+        data["supabase"] = {"schema_identity_command": [sys.executable, str(identity)]}
+        config.write_text(json.dumps(data), encoding="utf-8")
+        self.write("db/schema.sql", "create table t (id int);\n")
+        result = self.run_cli(config=config)
+        state = json.loads((self.run_dir / "state.json").read_text(encoding="utf-8"))
+        step = state["steps"]["database-policy-tests"]
+        self.assertEqual(step["outcome"], "passed")
+        self.assertRegex(step.get("schema_identity_sha256", ""), r"^[0-9a-f]{64}$")
+        attested = self.attest("--require-schema-identity",
+                               "--accept-unvalidated", "database-policy-tests/run-1",
+                               "--accept-unvalidated", "database-lint/run-1")
+        self.assertEqual(attested.returncode, 0, attested.stderr)
+        data["supabase"] = {}
+        config.write_text(json.dumps(data), encoding="utf-8")
+        other = self.root / "run-two"
+        self.run_cli(config=config, run_dir=other)
+        refused = subprocess.run(
+            [sys.executable, str(ATTEST), str(other / "report.json"), "--run-dir", str(other),
+             "--repo", self.repo, "--issuer", "Fixture operator",
+             "--output", str(other / "attestation.json"), "--require-schema-identity",
+             "--accept-unvalidated", "database-policy-tests/run-1",
+             "--accept-unvalidated", "database-lint/run-1"],
+            cwd=self.repo, capture_output=True, text=True)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("schema identity", refused.stderr)
+
+    def test_partial_ai_output_preserves_findings_without_coverage(self):
+        self.write("auth/policy.ts", "export const canRead = true\n")
+        result = self.run_cli(env={"FAKE_OQ_MODE": "partial", "FAKE_GITLEAKS_MODE": "clean"})
+        self.assertIn(result.returncode, (0, 1), result.stderr)
+        state = json.loads((self.run_dir / "state.json").read_text(encoding="utf-8"))
+        step = state["steps"]["review:openqodex"]
+        self.assertTrue(step.get("partial"))
+        self.assertEqual(step.get("coverage_paths"), [])
+        report = self.report()
+        self.assertTrue(any(f["rule"] == "openqodex:partial-rule" for f in report["findings"]))
+        self.assertNotEqual(report["verdict"], "PASS")
 
 
 if __name__ == "__main__":

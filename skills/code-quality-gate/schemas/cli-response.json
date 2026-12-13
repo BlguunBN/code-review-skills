@@ -1,28 +1,63 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "reviewgate CLI JSON envelope",
+  "$id": "https://github.com/BlguunBN/code-review-skills/schemas/cli-response.json",
+  "title": "ReviewGate CLI response envelope",
+  "description": "Stable machine-readable envelope printed to stdout by --json commands. Logs go to stderr.",
   "type": "object",
+  "required": [
+    "schema_version",
+    "command",
+    "run_id",
+    "snapshot_id",
+    "plan_id",
+    "mode",
+    "risk",
+    "verdict",
+    "readiness",
+    "execution_status",
+    "required_checks",
+    "completed_checks",
+    "missing_checks",
+    "findings",
+    "finding_count",
+    "coverage_gaps",
+    "evidence_references",
+    "limitations",
+    "next_actions"
+  ],
   "additionalProperties": false,
-  "required": ["schema_version", "command", "run_id", "snapshot_id", "plan_id", "mode", "risk",
-               "verdict", "execution_status", "required_checks", "completed_checks", "missing_checks",
-               "findings", "coverage_gaps", "evidence_references", "limitations", "next_actions"],
   "properties": {
-    "schema_version": {"type": "integer", "const": 1},
-    "command": {"type": "string", "minLength": 1},
+    "schema_version": {"const": 1},
+    "command": {"type": "string"},
     "run_id": {"type": ["string", "null"]},
     "snapshot_id": {"type": ["string", "null"]},
     "plan_id": {"type": ["string", "null"]},
     "mode": {"type": ["string", "null"]},
     "risk": {"type": ["string", "null"]},
-    "verdict": {"type": ["string", "null"]},
-    "execution_status": {"type": "string", "enum": ["complete", "partial", "unknown", "invalid", "verified", "valid"]},
-    "required_checks": {"type": "string"},
+    "verdict": {"type": ["string", "null"], "enum": ["PASS", "FAIL", "INCOMPLETE", null]},
+    "readiness": {
+      "type": "string",
+      "enum": ["verified_pass", "pending_attestation", "consistency_pass", "failed", "incomplete", "unknown"]
+    },
+    "execution_status": {
+      "type": "string",
+      "enum": ["complete", "partial", "unknown", "invalid", "verified", "valid"]
+    },
+    "required_checks": {"type": "array", "items": {"type": "string"}},
     "completed_checks": {"type": "array", "items": {"type": "string"}},
     "missing_checks": {"type": "array", "items": {"type": "string"}},
-    "findings": {"type": "array", "items": {"type": "object"}},
+    "findings": {"type": "integer", "minimum": 0},
+    "finding_count": {"type": "integer", "minimum": 0},
     "coverage_gaps": {"type": "array", "items": {"type": "string"}},
     "evidence_references": {"type": "array", "items": {"type": "string"}},
     "limitations": {"type": "array", "items": {"type": "string"}},
-    "next_actions": {"type": "array", "items": {"type": "string"}}
-  }
+    "next_actions": {"type": "array", "items": {"type": "string"}},
+    "tools": {"type": "object"}
+  },
+  "allOf": [
+    {
+      "if": {"properties": {"readiness": {"const": "verified_pass"}}, "required": ["readiness"]},
+      "then": {"properties": {"verdict": {"const": "PASS"}}, "required": ["verdict"]}
+    }
+  ]
 }

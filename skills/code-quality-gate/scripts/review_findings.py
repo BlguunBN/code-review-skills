@@ -266,12 +266,16 @@ def _ruleish(node):
     return node.get("rule") or node.get("ruleId") or node.get("rule_id") or node.get("check_id") or node.get("id")
 
 
-def generic_findings(data, repo, source):
+def generic_parse(data, repo, source, strict=True):
+    partial = False
     if isinstance(data, list):
         pass
     elif isinstance(data, dict):
         status = str(data.get("status") or data.get("state") or "").strip().lower()
-        require(status not in BAD_STATUSES, f"{source} reported incomplete status: {status}")
+        if status in BAD_STATUSES:
+            if strict:
+                raise ValueError(f"{source} reported incomplete status: {status}")
+            partial = True
         list_keys = [key for key in ("findings", "results", "issues") if isinstance(data.get(key), list)]
         require(bool(list_keys), f"{source} output has no findings list")
     else:
@@ -284,7 +288,10 @@ def generic_findings(data, repo, source):
             stack.extend(node)
         elif isinstance(node, dict):
             if _ruleish(node) and _finding_file(node) and not _is_finding_node(node, source):
-                raise ValueError(f"{source} output contains a partial finding record")
+                if strict:
+                    raise ValueError(f"{source} output contains a partial finding record")
+                partial = True
+                continue
             if _is_finding_node(node, source):
                 rule = node.get("rule") or node.get("ruleId") or node.get("rule_id") or node.get("check_id")
                 file = _finding_file(node)
@@ -299,7 +306,14 @@ def generic_findings(data, repo, source):
                                           source=source, native_id=node.get("id") or node.get("fingerprint") or node.get("ruleId")))
             stack.extend(node.values())
     if isinstance(data, list) and data and not found:
-        raise ValueError(f"{source} output list contained no recognizable findings")
+        if strict:
+            raise ValueError(f"{source} output list contained no recognizable findings")
+        partial = True
+    return found, partial
+
+
+def generic_findings(data, repo, source):
+    found, _partial = generic_parse(data, repo, source, strict=True)
     return found
 
 

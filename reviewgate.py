@@ -20,6 +20,12 @@ def _scripts_dir():
     checkout = here / "skills" / "code-quality-gate" / "scripts"
     if (checkout / "review.py").is_file():
         return checkout
+    assets = here / "reviewgate_assets" / "skills" / "code-quality-gate" / "scripts"
+    if (assets / "review.py").is_file():
+        return assets
+    installed = Path(sys.prefix) / "share" / "reviewgate" / "skills" / "code-quality-gate" / "scripts"
+    if (installed / "review.py").is_file():
+        return installed
     return here / "scripts"
 
 
