@@ -15,6 +15,19 @@ CASE_FIELDS = {"id", "family", "split", "files", "truth", "witness"}
 TRUTH_FIELDS = {"root", "category", "severity", "path", "line", "cross_file"}
 STATIC_FIELDS = {"kind", "contract", "reviewer", "path", "line"}
 DYNAMIC_FIELDS = {"kind", "failing_digest", "fixed_digest", "failing_exit", "fixed_exit"}
+STRUCTURAL_TOKEN = re.compile(
+    r"'(?:\\.|[^'\\])*'|\"(?:\\.|[^\"\\])*\"|"
+    r"[A-Za-z_$][\w$]*|\d+(?:\.\d+)?|===|!==|=>|==|!=|<=|>=|&&|\|\||\?\?|"
+    r"\+=|-=|\*=|/=|\*\*|\.\.\.|[^\s]"
+)
+STRUCTURAL_KEYWORDS = frozenset((
+    "and", "as", "async", "await", "begin", "between", "break", "case", "catch", "class",
+    "const", "continue", "create", "default", "delete", "do", "else", "end", "export",
+    "extends", "false", "finally", "for", "from", "function", "if", "import", "in",
+    "insert", "interface", "is", "let", "new", "not", "null", "of", "or", "private",
+    "protected", "public", "raise", "return", "select", "static", "throw", "true", "try",
+    "type", "undefined", "update", "using", "var", "when", "where", "with",
+))
 BENCHMARK_LABEL = re.compile(
     rb"""\b(?:expected[ _-])?severity['"]?(?:\*\*)?\s*[:=]\s*(?:\*\*)?\s*['"]?"""
     rb"(?:critical|high|medium|low|info)\b",
@@ -61,6 +74,53 @@ def _normalized_patch(files: dict) -> str:
     return _canonical_hash(changes)
 
 
+def _source_signatures(files: dict) -> list[str]:
+    signatures = []
+    for path, (before, after) in sorted(files.items()):
+        if path != "CONTRACT.md" and before != after:
+            old = before.decode("utf-8") if before is not None else ""
+            new = after.decode("utf-8") if after is not None else ""
+            old = re.sub(r"\b(?:workspace|group)_id\b", "scope_id", old)
+            new = re.sub(r"\b(?:workspace|group)_id\b", "scope_id", new)
+            signatures.append(_canonical_hash([old, new]))
+    if not signatures:
+        raise ValueError("fixture must contain normalized changes")
+    return signatures
+
+
+def _structural_source_signatures(files: dict) -> list[str]:
+    signatures = []
+    for path, (before, after) in sorted(files.items()):
+        if path == "CONTRACT.md" or before == after:
+            continue
+        names = {}
+
+        def normalize(source: bytes | None) -> str:
+            text = "" if source is None else source.decode("utf-8")
+            tokens = []
+            for token in STRUCTURAL_TOKEN.findall(text):
+                if token[:1] in ("'", '"'):
+                    tokens.append(token)
+                elif re.fullmatch(r"[A-Za-z_$][\w$]*", token):
+                    lowered = token.lower()
+                    if lowered in STRUCTURAL_KEYWORDS:
+                        tokens.append(lowered)
+                    else:
+                        tokens.append(f"ID{names.setdefault(token, len(names))}")
+                else:
+                    tokens.append(token)
+            return " ".join(tokens)
+
+        signatures.append(_canonical_hash([normalize(before), normalize(after)]))
+    if not signatures:
+        raise ValueError("fixture must contain normalized changes")
+    return signatures
+
+
+def _contains_symbol(source: bytes | None, symbol: str) -> bool:
+    return source is not None and symbol.encode("utf-8") in source
+
+
 def _has_location(record: dict, files: dict) -> bool:
     path, line = record.get("path"), record.get("line")
     if not isinstance(path, str) or path not in files or type(line) is not int:
@@ -85,10 +145,28 @@ def _validate_witness(witness: object, truth: dict | None, files: dict, contract
         raise ValueError("fixture requires a witness record")
     if split == "pilot" and witness == {"kind": "draft"}:
         return
+    cross_file = truth is not None and truth["cross_file"]
+    support_fields = {"support_path", "symbol"} if cross_file else set()
+    valid_support = True
+    if cross_file:
+        support_path, symbol = witness.get("support_path"), witness.get("symbol")
+        changed_path = truth["path"]
+        support = files.get(support_path) if isinstance(support_path, str) else None
+        changed = files.get(changed_path)
+        valid_support = (
+            support_path != changed_path and support_path != "CONTRACT.md" and support is not None
+            and support[0] == support[1] and changed is not None
+            and isinstance(symbol, str) and re.fullmatch(r"[@A-Za-z_$][@A-Za-z0-9_$./-]*", symbol)
+            and _contains_symbol(changed[0], symbol) and _contains_symbol(changed[1], symbol)
+            and _contains_symbol(support[0], symbol)
+        )
+        if not valid_support:
+            raise ValueError("cross-file witness must bind a shared symbol to an unchanged related support path")
     kind = witness.get("kind")
     if kind == "static":
         location = witness.get("path"), witness.get("line")
-        if (set(witness) == STATIC_FIELDS
+        required_fields = STATIC_FIELDS | support_fields
+        if (set(witness) == required_fields
                 and _nonblank(witness.get("reviewer")) and _nonblank(witness.get("contract"))
                 and witness["contract"].splitlines() == contract.decode("utf-8").splitlines()
                 and _has_location(witness, files)
@@ -97,7 +175,7 @@ def _validate_witness(witness: object, truth: dict | None, files: dict, contract
     if kind == "dynamic":
         failing, fixed = witness.get("failing_digest"), witness.get("fixed_digest")
         failing_exit, fixed_exit = witness.get("failing_exit"), witness.get("fixed_exit")
-        if (set(witness) == DYNAMIC_FIELDS
+        if (set(witness) == (DYNAMIC_FIELDS | support_fields) and valid_support
                 and isinstance(failing, str) and re.fullmatch(r"[0-9a-f]{64}", failing)
                 and isinstance(fixed, str) and re.fullmatch(r"[0-9a-f]{64}", fixed) and failing != fixed
                 and type(failing_exit) is int and failing_exit != 0
@@ -189,3 +267,193 @@ def compile_set(cases: list[dict], destination: Path, split: str) -> dict:
         "normalized_patches": {case_id: digest for digest, case_id in patches.items() if case_id in artifacts},
     }
     return {**manifest, "manifest_sha256": _canonical_hash(manifest)}
+
+
+def development_cases() -> list[dict]:
+    """Load the frozen expanded development catalog and validate its shape."""
+    path = Path(__file__).resolve().parent / "fixtures" / "v5-expanded.json"
+    try:
+        cases = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        raise ValueError(f"cannot load expanded development catalog: {error}") from error
+    if not isinstance(cases, list):
+        raise ValueError("expanded development catalog must be a list")
+    audit_set(cases)
+    return cases
+
+
+def _audit_partition(cases: object, split: str, catalog: dict) -> dict:
+    expected_families = {family for family, assigned in catalog["families"].items() if assigned == split}
+    expected_categories = catalog["defects"][split]
+    if not isinstance(cases, list) or len(cases) != len(expected_families) * 5:
+        raise ValueError(f"{split} requires {len(expected_families) * 5} candidates")
+    by_family = defaultdict(list)
+    ids = set()
+    patches = set()
+    source_signatures = {}
+    structural_source_signatures = {}
+    control_signatures = {}
+    defect_signatures = defaultdict(set)
+    contracts = {}
+    category_counts = Counter()
+    severity_counts = Counter()
+    roots_by_family = defaultdict(set)
+    cross_file_families = set()
+    inventory = []
+
+    for case in cases:
+        if not isinstance(case, dict) or set(case) != CASE_FIELDS:
+            raise ValueError("invalid fixture fields")
+        case_id, family = case["id"], case["family"]
+        if not isinstance(case_id, str) or not re.fullmatch(r"[0-9a-f]{8,64}", case_id) or case_id in ids:
+            raise ValueError("fixture ID must be unique and opaque")
+        ids.add(case_id)
+        if not isinstance(family, str) or family not in expected_families or case["split"] != split:
+            raise ValueError(f"{split} family is outside its frozen partition")
+        files = _validate_files(case["files"])
+        if any(BENCHMARK_LABEL.search(snapshot) for pair in files.values() for snapshot in pair if snapshot is not None):
+            raise ValueError("fixture snapshot contains an explicit benchmark label")
+        contract, contract_after = files.get("CONTRACT.md", (None, None))
+        if not contract or not contract.strip() or contract != contract_after:
+            raise ValueError("family requires one unchanged, shared CONTRACT.md")
+        if contracts.setdefault(family, contract) != contract:
+            raise ValueError("family requires one unchanged, shared CONTRACT.md")
+        truth = case["truth"]
+        _validate_truth(truth, files, expected_categories)
+        _validate_witness(case["witness"], truth, files, contract, split)
+        patch = _normalized_patch(files)
+        if patch in patches:
+            raise ValueError("duplicate normalized patch or repeated control")
+        patches.add(patch)
+        if truth is not None:
+            for signature in _source_signatures(files):
+                if signature in defect_signatures[family]:
+                    raise ValueError("repeated defect fingerprint within family")
+                defect_signatures[family].add(signature)
+                if signature in source_signatures and source_signatures[signature] != family:
+                    raise ValueError("cosmetic source copy across families")
+                source_signatures[signature] = family
+            if truth["category"] == "cross-file":
+                for signature in _structural_source_signatures(files):
+                    if signature in structural_source_signatures and structural_source_signatures[signature] != family:
+                        raise ValueError("structural source clone across families")
+                    structural_source_signatures[signature] = family
+        else:
+            for signature in _source_signatures(files):
+                if signature in control_signatures and control_signatures[signature] != family:
+                    raise ValueError("repeated control structure across families")
+                control_signatures[signature] = family
+        by_family[family].append((case, files))
+        inventory.append({"id": case_id, "family": family, "split": split, "truth": truth})
+        if truth is not None:
+            category_counts[truth["category"]] += 1
+            severity_counts[truth["severity"]] += 1
+            if truth["root"] in roots_by_family[family]:
+                raise ValueError("family requires four distinct truth roots")
+            roots_by_family[family].add(truth["root"])
+            if truth["cross_file"]:
+                changed_sources = [path for path, (before, after) in files.items()
+                                   if path != "CONTRACT.md" and before != after]
+                supporting_sources = [path for path, (before, after) in files.items()
+                                      if path != "CONTRACT.md" and before == after]
+                if not changed_sources or not supporting_sources:
+                    raise ValueError("cross-file truth requires changed and supporting source files")
+                cross_file_families.add(family)
+            if truth["category"] == "cross-file" and not truth["cross_file"]:
+                raise ValueError("cross-file category requires cross-file truth")
+
+    if set(by_family) != expected_families:
+        raise ValueError(f"{split} family inventory does not match frozen slots")
+    for family, members in by_family.items():
+        if len(members) != 5:
+            raise ValueError("fixture family requires five candidates")
+        defects = [case["truth"] for case, _ in members if case["truth"] is not None]
+        controls = [case for case, _ in members if case["truth"] is None]
+        if len(defects) != 4 or len(controls) != 1 or len(roots_by_family[family]) != 4:
+            raise ValueError("fixture family requires four distinct defects and one clean control")
+        if split == "dev" and Counter(truth["severity"] for truth in defects) != Counter(
+                {"critical": 1, "high": 2, "medium": 1}):
+            raise ValueError("development family severity counts are imbalanced")
+    if split == "dev" and cross_file_families != expected_families:
+        raise ValueError("every development family requires a cross-file defect")
+    if category_counts != Counter(expected_categories):
+        raise ValueError(f"{split} category denominators do not match frozen quotas")
+    if split == "dev" and severity_counts != Counter({"critical": 30, "high": 60, "medium": 30}):
+        raise ValueError("development severity denominators do not match frozen quotas")
+
+    for first, second in ((left, right) for index, left in enumerate(contracts.values())
+                          for right in list(contracts.values())[index + 1:]):
+        if SequenceMatcher(None, first.decode("utf-8"), second.decode("utf-8"), autojunk=False).ratio() >= 0.94:
+            raise ValueError("cosmetic family contract copies are not allowed")
+    inventory.sort(key=lambda item: item["id"])
+    return {
+        "case_count": len(cases),
+        "family_count": len(by_family),
+        "control_count": sum(case["truth"] is None for case in cases),
+        "category_counts": {key: category_counts[key] for key in expected_categories},
+        "severity_counts": {key: severity_counts[key] for key in ("critical", "high", "medium")},
+        "cross_file_family_count": len(cross_file_families),
+        "inventory_sha256": _canonical_hash(inventory),
+        "normalized_patch_count": len(patches),
+    }
+
+
+def audit_set(dev: list[dict], sealed: list[dict] | None = None) -> dict:
+    """Audit development data and, only when supplied, sealed structure without claiming quality."""
+    if not isinstance(dev, list):
+        raise ValueError("development cases must be a list")
+    catalog = json.loads(CATALOG.read_text(encoding="utf-8"))
+    development = _audit_partition(dev, "dev", catalog)
+    if sealed is None:
+        return {
+            "status": "development-only",
+            "development": development,
+            "sealed": None,
+            "holdout_claim_allowed": False,
+            "quality_claim_allowed": False,
+        }
+    dev_families = {case["family"] for case in dev}
+    if not isinstance(sealed, list):
+        raise ValueError("sealed cases must be a list")
+    seal_families = set()
+    for case in sealed:
+        if not isinstance(case, dict) or not isinstance(case.get("family"), str):
+            raise ValueError("invalid sealed fixture fields")
+        seal_families.add(case["family"])
+    if dev_families & seal_families:
+        raise ValueError("family overlap across partitions")
+    seal = _audit_partition(sealed, "sealed", catalog)
+    dev_ids = {case["id"] for case in dev}
+    if dev_ids & {case["id"] for case in sealed}:
+        raise ValueError("case ID overlap across partitions")
+    dev_patches = {_normalized_patch(_validate_files(case["files"])) for case in dev}
+    seal_patches = {_normalized_patch(_validate_files(case["files"])) for case in sealed}
+    if dev_patches & seal_patches:
+        raise ValueError("duplicate normalized patch across partitions")
+    dev_sources = {signature for case in dev if case["truth"] is not None
+                   for signature in _source_signatures(_validate_files(case["files"]))}
+    seal_sources = {signature for case in sealed if case["truth"] is not None
+                    for signature in _source_signatures(_validate_files(case["files"]))}
+    if dev_sources & seal_sources:
+        raise ValueError("cosmetic source copy across partitions")
+    dev_structures = {signature for case in dev
+                      if case["truth"] is not None and case["truth"]["category"] == "cross-file"
+                      for signature in _structural_source_signatures(_validate_files(case["files"]))}
+    seal_structures = {signature for case in sealed
+                       if case["truth"] is not None and case["truth"]["category"] == "cross-file"
+                       for signature in _structural_source_signatures(_validate_files(case["files"]))}
+    if dev_structures & seal_structures:
+        raise ValueError("structural source clone across partitions")
+    dev_controls = {signature for case in dev if case["truth"] is None
+                    for signature in _source_signatures(_validate_files(case["files"]))}
+    seal_controls = {signature for case in sealed if case["truth"] is None
+                     for signature in _source_signatures(_validate_files(case["files"]))}
+    if dev_controls & seal_controls:
+        raise ValueError("repeated control structure across partitions")
+    return {
+        "status": "development-and-sealed-structure-validated",
+        "development": development,
+        "sealed": seal,
+        "holdout_claim_allowed": False,
+        "quality_claim_allowed": False,
+    }
