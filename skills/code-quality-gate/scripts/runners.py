@@ -50,13 +50,32 @@ def version_compatible(name, text):
     return parsed[0] == minimum[0] and parsed >= minimum
 
 
+def runtime_names():
+    """Return the ordered set of required runtime modules shipped in the wheel."""
+    return (
+        "review.py",
+        "review_findings.py",
+        "review_workspace.py",
+        "verify-report.py",
+        "store.py",
+        "runners.py",
+        "scanners.py",
+        "providers.py",
+        "reporting.py",
+    )
+
+
 def implementation_fingerprint():
     digest = hashlib.sha256()
-    for name in ("review.py", "review_findings.py", "review_workspace.py", "verify-report.py",
-         "store.py", "runners.py", "scanners.py", "providers.py", "reporting.py"):
+    for name in runtime_names():
         path = HERE / name
-        digest.update(name.encode())
-        digest.update(path.read_bytes() if path.is_file() else b"missing")
+        if not path.is_file():
+            raise FileNotFoundError(f"required runtime module is missing: {name}")
+        content = path.read_bytes()
+        digest.update(name.encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(len(content).to_bytes(8, "big"))
+        digest.update(content)
     return digest.hexdigest()
 
 
