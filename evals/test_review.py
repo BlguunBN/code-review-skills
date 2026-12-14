@@ -506,6 +506,17 @@ class ReviewCliTests(unittest.TestCase):
                 "--issuer", "Fixture operator", "--output", attestation, *extra]
         return subprocess.run(args, text=True, capture_output=True, env=self.env)
 
+    def republish_final(self):
+        # Tests that hand-edit report.json to probe attester checks must
+        # refresh the C1 finalization marker first; marker forgery is the
+        # documented residual, attester recompute remains the gate.
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "run_guard", ROOT / "skills/code-quality-gate/scripts/run_guard.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        module.publish_final(self.run_dir)
+
     def test_attester_rejects_flipped_finding_state_without_accept_state(self):
         self.write("README.md", "candidate\n")
         self.run_cli()
@@ -515,6 +526,7 @@ class ReviewCliTests(unittest.TestCase):
         finding["state"] = "refuted"
         finding["blocking"] = False
         report_path.write_text(json.dumps(report), encoding="utf-8")
+        self.republish_final()
         refused = self.attest()
         self.assertNotEqual(refused.returncode, 0)
         self.assertIn("state differs", refused.stderr)
@@ -547,6 +559,7 @@ class ReviewCliTests(unittest.TestCase):
         review = next(r for r in report["reviews"] if r["reviewer"] == "host-ingested" or r.get("execution"))
         review["execution"]["artifacts"] = []
         report_path.write_text(json.dumps(report), encoding="utf-8")
+        self.republish_final()
         result = self.attest("--accept-unvalidated", "primary/run-1")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("no artifacts", result.stderr)
@@ -559,6 +572,7 @@ class ReviewCliTests(unittest.TestCase):
         review = next(r for r in report["reviews"] if r["reviewer"] == "openqodex")
         review["coverage"] = [{"path": "db/never-scanned.sql", "boundary": "database"}]
         report_path.write_text(json.dumps(report), encoding="utf-8")
+        self.republish_final()
         result = self.attest()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("coverage", result.stderr)
@@ -820,6 +834,7 @@ raise SystemExit(0)
         finding["state"] = "refuted"
         finding["blocking"] = False
         report_path.write_text(json.dumps(report), encoding="utf-8", newline="\n")
+        self.republish_final()
         trusted = self.root / "trusted-reviewers.json"
         trusted.write_text(json.dumps({"host-ingested": "host"}), encoding="utf-8", newline="\n")
         log = self.root / "override-log.jsonl"

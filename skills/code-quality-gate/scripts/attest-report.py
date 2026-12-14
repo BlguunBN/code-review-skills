@@ -61,6 +61,23 @@ def occurrence_set(finding):
 
 
 def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    pre = argparse.ArgumentParser(add_help=False)
+    pre.add_argument("--run-dir")
+    known, _unknown = pre.parse_known_args(argv)
+    if known.run_dir:
+        if not Path(known.run_dir).is_dir():
+            fail(f"run directory does not exist: {known.run_dir}")
+        import run_guard
+        try:
+            with run_guard.exclusive(Path(known.run_dir)):
+                return _main(argv)
+        except (ValueError, OSError) as error:
+            fail(str(error))
+    return _main(argv)
+
+
+def _main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("report", help="review report JSON to attest")
     parser.add_argument("--run-dir", required=True, help="run directory holding plan.json and raw artifacts")
@@ -96,7 +113,7 @@ def main(argv=None):
     run_dir = Path(args.run_dir).resolve()
     repo = Path(args.repo).resolve()
     report_path = Path(args.report).resolve()
-    if not report_path.name.startswith("report") or report_path.parent != run_dir:
+    if report_path.name != "report.json" or report_path.parent != run_dir:
         fail("report must be report.json inside the run directory")
     report_bytes = report_path.read_bytes()
     try:
@@ -109,6 +126,12 @@ def main(argv=None):
     plan = json.loads(plan_path.read_text(encoding="utf-8"))
     if report.get("plan_id") != plan["plan_id"] or report.get("snapshot_id") != plan["snapshot_id"]:
         fail("report plan_id/snapshot_id do not match plan.json")
+
+    import run_guard
+    try:
+        run_guard.require_final(run_dir)
+    except (ValueError, OSError) as error:
+        fail(str(error))
 
     findings = {item["fingerprint"]: item for item in report.get("findings", [])}
     accepted = set(args.accept_unvalidated)

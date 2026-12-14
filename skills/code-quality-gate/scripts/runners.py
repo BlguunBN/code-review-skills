@@ -60,6 +60,7 @@ def runtime_names():
         "oq_graph.py",
         "impact.py",
         "review_context.py",
+        "run_guard.py",
         "verify-report.py",
         "store.py",
         "runners.py",
@@ -495,6 +496,8 @@ def do_run(args):
     state.pop("attestation_verified", None)
     write_json(run_dir / "state.json", state)
     (run_dir / "report.json").unlink(missing_ok=True)
+    import run_guard
+    run_guard.invalidate_final(run_dir)
     notes = []
     for check_id in check_ids:
         existing = previous.get(check_id)

@@ -242,6 +242,8 @@ def assemble(run_dir, registry_path=None):
     if verdict is None:
         raise ValueError("could not compute a consistent verdict")
     write_json(run_dir / "report.json", report)
+    import run_guard
+    run_guard.publish_final(run_dir, state)
     return report, result
 
 

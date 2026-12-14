@@ -285,8 +285,18 @@ def main():
     store.QUIET = bool(getattr(args, "json", False))
     store.ENVELOPE_DONE = False
     store.VERIFIED_THIS_RUN = False
+    _LOCKED = {"plan", "review", "run", "resume", "pre-pr", "audit",
+               "assemble", "ingest-review", "triage", "handoff"}
     try:
-        rc = dispatch(args)
+        if args.command in _LOCKED and getattr(args, "run_dir", None):
+            import run_guard
+            _run_dir = Path(args.run_dir)
+            with run_guard.exclusive(_run_dir):
+                if args.command != "handoff":
+                    run_guard.invalidate_final(_run_dir)
+                rc = dispatch(args)
+        else:
+            rc = dispatch(args)
     except (ValueError, OSError, json.JSONDecodeError) as error:
         if store.QUIET:
             print(json.dumps(build_envelope(args.command, getattr(args, "run_dir", None),
