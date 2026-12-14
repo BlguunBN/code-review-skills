@@ -387,7 +387,9 @@ class ScannerDatabaseTests(unittest.TestCase):
 
 class AttesterDatabaseTests(unittest.TestCase):
     def _fabricated_db_run(self, tmp, mutate=None, db_outcome="passed", with_finding=False,
-                           downgrade_finding=False, db_artifacts_empty=False):
+                           downgrade_finding=False, db_artifacts_empty=False,
+                           check_id="database-policy-tests",
+                           db_reference="database-policy-tests/run-1"):
         run_dir = Path(tmp)
         (run_dir / "raw").mkdir(parents=True, exist_ok=True)
         proof, expected = valid_database_proof()
@@ -428,7 +430,7 @@ class AttesterDatabaseTests(unittest.TestCase):
                             "receipt_reference": rec1["reference"], "receipt_sha256": fin1["receipt_sha256"],
                             "receipt_policy_id": "policy-1", "receipt_image": img1,
                             "receipt_context_sha256": "c" * 64, "receipt_config_sha256": "d" * 64},
-            "database-policy-tests": {
+            check_id: {
                 "tool": "supabase", "tool_version": "2.0.0", "config_sha256": "d" * 64,
                 "receipt_reference": rec2["reference"], "receipt_sha256": fin2["receipt_sha256"],
                 "receipt_policy_id": "policy-1", "receipt_image": proof["image"],
@@ -436,7 +438,7 @@ class AttesterDatabaseTests(unittest.TestCase):
                 "database_proof_sha256": proof_sha, "database_expected_sha256": expected_sha}}
         state = {"config_source": "explicit", "execution_manifest": manifest,
                  "steps": {"secret-scan": {"id": "secret-scan", "tool": "gitleaks", "data": {"receipt": rec1}},
-                           "database-policy-tests": {
+                           check_id: {
                                "database_proof_sha256": proof_sha,
                                "database_proof_reference": "raw/jobs/database-policy-tests/database-proof-0.bin",
                                "database_expected": expected, "receipt": rec2}}}
@@ -465,9 +467,9 @@ class AttesterDatabaseTests(unittest.TestCase):
                                             "tool_version": "8.28.0", "outcome": "passed",
                                             "artifacts": [{"reference": "raw/secret-scan.json",
                                                            "sha256": hashlib.sha256(b"[]").hexdigest()}]}},
-                             {"id": "database-policy-tests",
+                             {"id": check_id,
                               "finding_refs": [_finding["fingerprint"]] if _finding else [],
-                              "execution": {"reference": "database-policy-tests/run-1", "tool": "supabase",
+                              "execution": {"reference": db_reference, "tool": "supabase",
                                             "tool_version": "2.0.0", "outcome": db_outcome,
                                             "artifacts": ([] if db_artifacts_empty else [{"reference": "raw/jobs/database-policy-tests/database-proof-0.bin",
                                                            "sha256": proof_sha}])}}],
@@ -547,6 +549,23 @@ class AttesterDatabaseTests(unittest.TestCase):
             result = self._attest(run_dir)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("database-policy-tests/run-1", result.stdout + result.stderr)
+
+
+    def test_attester_rejects_reserved_check_id(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir, _ = self._fabricated_db_run(tmp, check_id="v5-challenge")
+            result = self._attest(run_dir)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("reserved", (result.stdout + result.stderr).lower())
+
+
+    def test_attester_rejects_reserved_reference_alias(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir, _ = self._fabricated_db_run(
+                tmp, db_reference="v5-challenge/run-1")
+            result = self._attest(run_dir)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("reserved", (result.stdout + result.stderr).lower())
 
 
 if __name__ == "__main__":

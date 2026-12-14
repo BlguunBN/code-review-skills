@@ -18,6 +18,7 @@ _HERE = Path(__file__).resolve().parent
 if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 import execution_policy
+import routing
 
 
 RISKS = ("low", "standard", "high")
@@ -298,6 +299,12 @@ def make_plan(args):
     checks = set(policy.get("required_checks", []))
     for surface in surfaces:
         checks.update(policy.get("surface_checks", {}).get(surface, []))
+    if checks & routing.RESERVED_CHECKS:
+        checks.update({"v5-context", "v5-challenge"})
+        if set(surfaces) & {"authorization", "tenant", "database"}:
+            checks.add("v5-invariant")
+        if "database" in surfaces:
+            checks.add("database-policy-tests")
     mode = {"low": "FAST", "standard": "STANDARD", "high": "DEEP"}[risk]
     if args.architecture:
         mode = "ARCHITECTURE"

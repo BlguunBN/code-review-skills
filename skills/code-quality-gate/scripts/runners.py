@@ -28,6 +28,7 @@ from review_findings import (
     parse_openqodex, parse_osv, parse_semgrep, parse_zizmor, relpath, sha256_file, union_occurrences, write_json,
 )
 import execution_policy
+import routing
 import worker
 import store
 from store import (
@@ -67,6 +68,7 @@ def runtime_names():
         "worker.py",
         "receipts.py",
         "db_evidence.py",
+        "routing.py",
         "verify-report.py",
         "store.py",
         "runners.py",
@@ -164,6 +166,16 @@ def collect_graph_context(ctx):
     worker_policy = ctx.get("worker") if isinstance(ctx, dict) else None
     return collect(ctx, lambda argv, cwd, timeout: bounded_invoke(
         argv, cwd, timeout, scratch=scratch, worker=worker_policy))
+
+
+def _refuse_reserved_commands(config):
+    if not isinstance(config, dict) or "commands" not in config:
+        return
+    commands = config.get("commands")
+    require(isinstance(commands, dict), "commands must be an object")
+    overlap = sorted(set(commands) & routing.RESERVED_CHECKS)
+    require(not overlap,
+            f"reserved V5 checks cannot be overridden by generic commands: {overlap}")
 
 
 def _v5_settings(config):
@@ -493,6 +505,7 @@ def do_run(args):
         config_source = "candidate-proposed"
     config, digest = store.gate.read_document(config_path) if config_path else ({}, None)
     require(not pin or digest == pin, "explicit --config digest does not match the --config-sha256 pin")
+    _refuse_reserved_commands(config)
     v5_settings = _v5_settings(config)
     policy = execution_policy.policy_for(config) if v5_settings else {}
     worker_policy = None
@@ -601,6 +614,9 @@ def do_run(args):
     run_guard.invalidate_final(run_dir)
     notes = []
     for check_id in check_ids:
+        if check_id in routing.RESERVED_CHECKS:
+            notes.append(f"reserved check {check_id} deferred to attestation evaluation")
+            continue
         existing = previous.get(check_id)
         if existing and step_reusable(existing, ctx):
             state["steps"][check_id] = existing

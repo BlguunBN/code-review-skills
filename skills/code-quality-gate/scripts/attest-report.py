@@ -33,6 +33,7 @@ SEVERITY_RANK = review.SEVERITY_ORDER
 
 import db_evidence
 import receipts
+import routing
 
 
 def fail(message):
@@ -281,6 +282,12 @@ def _main(argv=None):
     accepted = set(args.accept_unvalidated)
     if accepted & receipt_refs:
         fail("--accept-unvalidated does not apply to receipt-bound V5 executions")
+    def _reserved_segment(value):
+        return isinstance(value, str) and any(
+            segment.strip().lower() in routing.RESERVED_CHECKS
+            for segment in value.split("/"))
+    if any(_reserved_segment(ref) for ref in accepted):
+        fail("--accept-unvalidated does not apply to reserved V5 checks")
     accept_state = set(args.accept_state)
     accept_occurrence = list(args.accept_occurrence_state)
     remaining_occurrence_accepts = list(accept_occurrence)
@@ -306,6 +313,12 @@ def _main(argv=None):
             tool = execution.get("tool")
             tool_parser = review.PARSERS.get(tool)
             check_id = entry.get("id") or (f"review:{entry.get('reviewer')}" if section == "reviews" else None)
+            if isinstance(check_id, str) and check_id in routing.RESERVED_CHECKS:
+                fail(f"reserved check {check_id} cannot be attested as a generic execution")
+            if isinstance(reference, str) and any(
+                    segment.strip().lower() in routing.RESERVED_CHECKS
+                    for segment in reference.split("/")):
+                fail(f"reserved check reference {reference} cannot be attested as a generic execution")
             mapped = review.CHECK_TO_TOOL.get(check_id) if check_id else None
             mapped_parser = review.PARSERS.get(mapped) if mapped else None
             parser_backed = bool(tool_parser or mapped_parser)

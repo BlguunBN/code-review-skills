@@ -1,10 +1,10 @@
 {
   "version": 1,
-  "required_checks": ["secret-scan"],
+  "required_checks": ["secret-scan", "v5-context", "v5-challenge"],
   "surface_checks": {
-    "authorization": ["authorization-tests"],
-    "tenant": ["authorization-tests"],
-    "database": ["database-lint", "database-policy-tests"],
+    "authorization": ["authorization-tests", "v5-invariant"],
+    "tenant": ["authorization-tests", "v5-invariant"],
+    "database": ["database-lint", "database-policy-tests", "v5-invariant"],
     "api": ["api-contract-tests"],
     "frontend": ["lint"],
     "private-data": ["data-handling-tests"],

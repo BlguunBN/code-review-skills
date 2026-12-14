@@ -242,17 +242,17 @@ class ProfileTests(unittest.TestCase):
         self.assertLessEqual(set(profile), {"version", "required_checks", "surface_checks",
                                             "high_risk_paths", "surfaces", "require_registry"})
         surfaces = profile["surface_checks"]
-        self.assertEqual(surfaces["authorization"], ["authorization-tests"])
-        self.assertEqual(surfaces["tenant"], ["authorization-tests"])
+        self.assertEqual(surfaces["authorization"], ["authorization-tests", "v5-invariant"])
+        self.assertEqual(surfaces["tenant"], ["authorization-tests", "v5-invariant"])
         self.assertIn("database-policy-tests", surfaces["database"])
         known = {"authorization", "tenant", "database", "api", "frontend",
                  "private-data", "secrets", "supply-chain", "ci"}
         self.assertLessEqual(set(surfaces), known)
-        # Reserved V5 check names arrive in D1; the B4 example must not use them.
+        # Reserved V5 check names are pinned by routing (D1); only the registered reserved ids may appear.
         checks = set(profile.get("required_checks", []))
         for values in surfaces.values():
             checks.update(values)
-        self.assertFalse(any(name.startswith("v5-") for name in checks))
+        self.assertLessEqual({name for name in checks if name.startswith("v5-")}, {"v5-context", "v5-challenge", "v5-invariant", "v5-graph", "v5-distinct-model"})
         self.assertIs(profile["require_registry"], False)
 
     def test_v5_web_profile_passes_real_policy_loader(self):
@@ -264,8 +264,8 @@ class ProfileTests(unittest.TestCase):
         spec.loader.exec_module(module)
         digest = hashlib.sha256(PROFILE.read_bytes()).hexdigest()
         policy = module.load_policy(PROFILE, digest)
-        self.assertEqual(policy["surface_checks"]["authorization"], ["authorization-tests"])
-        self.assertEqual(policy["surface_checks"]["tenant"], ["authorization-tests"])
+        self.assertEqual(policy["surface_checks"]["authorization"], ["authorization-tests", "v5-invariant"])
+        self.assertEqual(policy["surface_checks"]["tenant"], ["authorization-tests", "v5-invariant"])
         self.assertIn("database-policy-tests", policy["surface_checks"]["database"])
 
 
