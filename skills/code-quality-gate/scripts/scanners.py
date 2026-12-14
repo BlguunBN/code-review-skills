@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import time
+import uuid
 from pathlib import Path, PurePosixPath
 
 HERE = Path(__file__).resolve().parent
@@ -299,7 +300,7 @@ def step_reusable(step, ctx):
     return True
 
 
-def disposable_copy(ctx, name):
+def disposable_copy(ctx, name, *, strict=False):
     jobs = (ctx["run_dir"] / "jobs").resolve()
     jobs.mkdir(parents=True, exist_ok=True)
     target = jobs / name
@@ -309,8 +310,75 @@ def disposable_copy(ctx, name):
         shutil.copytree(ctx["source"], target, symlinks=True)
     except OSError:
         shutil.rmtree(target, ignore_errors=True)
+        if strict:
+            raise
         shutil.copytree(ctx["source"], target)
+    except BaseException:
+        shutil.rmtree(target, ignore_errors=True)
+        raise
     return target
+
+
+def _reject_candidate_openqodex(source):
+    metadata = Path(source) / ".openqodex"
+    try:
+        metadata.lstat()
+    except FileNotFoundError:
+        supplied = False
+    except OSError as error:
+        raise ValueError(f"cannot inspect candidate .openqodex metadata: {error}") from error
+    else:
+        supplied = True
+    index_entries = _workspace.records(_workspace.git_bytes(source, "ls-files", "--stage", "-z"))
+    tracked = False
+    for entry in index_entries:
+        fields = entry.split(b"\t", 1)
+        if len(fields) == 2:
+            name = fields[1].replace(b"\\", b"/")
+            if name == b".openqodex" or name.startswith(b".openqodex/"):
+                tracked = True
+                break
+    require(not supplied and not tracked,
+            "candidate-supplied root .openqodex metadata is unsupported for graph processing")
+
+
+def graph_copy(ctx):
+    """Create a unique, snapshot-verified disposable copy for graph tooling."""
+    source = Path(ctx.get("source") or ctx["workspace"]).resolve()
+    require(ctx.get("plan") and ctx.get("repo"), "graph copy requires a planned verified workspace")
+    _reject_candidate_openqodex(source)
+    _workspace.verify_workspace(ctx["repo"], ctx["plan"], source)
+    before = _workspace.inventory(source)
+
+    name = f"graph-{uuid.uuid4().hex}"
+    copy_ctx = dict(ctx)
+    copy_ctx["source"] = source
+    target = disposable_copy(copy_ctx, name, strict=True)
+    try:
+        after_source = _workspace.inventory(source)
+        require(before == after_source, "verified workspace changed while graph copy was created")
+        copied = _workspace.inventory(target)
+        require(before == copied, "graph copy differs from the verified workspace inventory")
+        _workspace.verify_workspace(ctx["repo"], ctx["plan"], target)
+    except BaseException:
+        discard_copy(ctx, target)
+        raise
+
+    inventories = ctx.setdefault("graph_copy_inventories", {})
+    inventories[str(target.resolve())] = before
+    return target
+
+
+def verify_graph_copy(ctx, target):
+    """Require a graph job to preserve all candidate source bytes and modes."""
+    jobs = (ctx["run_dir"] / "jobs").resolve()
+    resolved = Path(target).resolve()
+    require(jobs in resolved.parents, "graph copy is outside its disposable jobs directory")
+    baseline = (ctx.get("graph_copy_inventories") or {}).get(str(resolved))
+    require(baseline is not None, "graph copy has no recorded source inventory")
+    require(_workspace.inventory(resolved) == baseline,
+            "graph processing modified the verified source inventory")
+    return None
 
 
 def discard_copy(ctx, target):

@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 
 
@@ -40,6 +41,89 @@ def records(data):
 def fingerprint(value):
     encoded = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()
     return hashlib.sha256(encoded).hexdigest()
+
+
+def _reparse_or_link(path, info):
+    attributes = getattr(info, "st_file_attributes", 0)
+    reparse_point = bool(attributes & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400))
+    return stat.S_ISLNK(info.st_mode) or reparse_point
+
+
+def inventory(root):
+    """Hash source paths, bytes, and modes without following filesystem links.
+
+    The root Git metadata and generated root OpenQodex cache are deliberately
+    omitted. Nested metadata and all other entries, including ignored files,
+    remain part of the inventory.
+    """
+    root = Path(root)
+    try:
+        root_info = root.lstat()
+    except OSError as error:
+        raise ValueError(f"cannot inventory workspace root: {error}") from error
+    require(stat.S_ISDIR(root_info.st_mode) and not _reparse_or_link(root, root_info),
+            "workspace inventory root must be a real directory")
+    root = root.resolve()
+    result = {}
+
+    # The root .git entry is excluded from source evidence, but it must still
+    # be an ordinary Git directory or worktree pointer file. A link here could
+    # redirect graph tooling outside the expendable copy.
+    git_entry = root / ".git"
+    try:
+        git_info = git_entry.lstat()
+    except FileNotFoundError:
+        git_info = None
+    except OSError as error:
+        raise ValueError(f"cannot inspect root Git metadata: {error}") from error
+    if git_info is not None:
+        require(not _reparse_or_link(git_entry, git_info)
+                and (stat.S_ISDIR(git_info.st_mode) or stat.S_ISREG(git_info.st_mode)),
+                "unsupported root Git metadata entry")
+
+    pending = [root]
+    while pending:
+        directory = pending.pop()
+        try:
+            with os.scandir(directory) as scan:
+                entries = sorted(scan, key=lambda entry: entry.name)
+        except OSError as error:
+            relative = directory.relative_to(root).as_posix()
+            raise ValueError(f"cannot read workspace directory {relative or '.'}: {error}") from error
+        for entry in entries:
+            relative_path = Path(entry.path).relative_to(root)
+            relative = relative_path.as_posix()
+            if relative == ".git" or relative == ".openqodex":
+                continue
+            path = Path(entry.path)
+            try:
+                before = entry.stat(follow_symlinks=False)
+            except OSError as error:
+                raise ValueError(f"cannot inspect workspace entry {relative}: {error}") from error
+            require(not _reparse_or_link(path, before), f"symlink or junction in graph source: {relative}")
+            mode = stat.S_IMODE(before.st_mode)
+            if stat.S_ISDIR(before.st_mode):
+                result[f"{relative}/"] = f"dir:{mode:o}"
+                pending.append(path)
+                continue
+            require(stat.S_ISREG(before.st_mode), f"unsupported workspace entry: {relative}")
+            try:
+                digest = hashlib.sha256()
+                with path.open("rb") as source:
+                    for chunk in iter(lambda: source.read(256 * 1024), b""):
+                        digest.update(chunk)
+                after = path.lstat()
+            except OSError as error:
+                raise ValueError(f"cannot read workspace file {relative}: {error}") from error
+            require(not _reparse_or_link(path, after) and stat.S_ISREG(after.st_mode),
+                    f"workspace entry changed type while hashing: {relative}")
+            # DirEntry.stat omits stable device/inode identities on Windows;
+            # size, timestamp and mode are portable mutation indicators.
+            stable_fields = ("st_size", "st_mtime_ns", "st_mode")
+            require(all(getattr(before, field, None) == getattr(after, field, None) for field in stable_fields),
+                    f"workspace entry changed while hashing: {relative}")
+            result[relative] = f"file:{mode:o}:{digest.hexdigest()}"
+    return result
 
 
 def object_id(root, ref):
@@ -154,6 +238,21 @@ def _build(repo, plan, workspace):
         return
     git_bytes(workspace, "update-ref", "--no-deref", "HEAD", state["head"])
     index_data = git_bytes(repo, "ls-files", "--stage", "-z")
+    # A local clone transfers objects reachable from refs, but staged index
+    # blobs are commonly dangling from the clone's point of view. Materialize
+    # each such blob before installing the index that references it.
+    for relative, mode, sha in _index_entries(index_data):
+        if mode == "160000" or git_rc(workspace, "cat-file", "-e", f"{sha}^{{blob}}") == 0:
+            continue
+        blob = git_bytes(repo, "cat-file", "blob", sha)
+        result = subprocess.run(["git", "--no-replace-objects", "-C", str(workspace),
+                                 "hash-object", "-w", "--stdin"],
+                                input=blob, capture_output=True, check=False)
+        require(result.returncode == 0,
+                f"Git hash-object failed for staged blob {relative}: "
+                f"{result.stderr.decode(errors='replace').strip()}")
+        transferred = result.stdout.decode("ascii", errors="replace").strip()
+        require(transferred == sha, f"transferred staged blob identity mismatch: {relative}")
     git_bytes(workspace, "update-index", "-z", "--index-info", input_bytes=index_data)
     entries = _index_entries(index_data)
     for relative, mode, sha in entries:
