@@ -279,6 +279,35 @@ class ScaleTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "structural source clone"):
             audit_set(cases)
 
+    def test_rejects_renamed_structural_clone_within_family(self):
+        cases = deepcopy(development_cases())
+        source = next(case for case in cases if case["family"] == "f19" and case["truth"] and case["truth"]["root"].endswith("wire_key_renamed_without_route_update"))
+        target = next(case for case in cases if case["family"] == "f19" and case["truth"] and case["truth"]["root"].endswith("status_enum_disagrees_with_caller"))
+        source_file = _changed_path(source)
+        target_file = _changed_path(target)
+        target_file["before"] = source_file["before"].replace("to_billing_row", "to_billing_status")
+        target_file["after"] = source_file["after"].replace("to_billing_row", "to_billing_status")
+        target["truth"]["root"] = "billing_schedule_adapter:renamed_wire_clone"
+        target["truth"]["path"] = target_file["path"]
+        target["truth"]["line"] = 2
+        target["witness"]["path"] = target_file["path"]
+        target["witness"]["line"] = 2
+        target["witness"]["symbol"] = "to_billing_status"
+        with self.assertRaisesRegex(ValueError, "structural source clone across distinct cases"):
+            audit_set(cases)
+
+    def test_cross_file_symbol_requires_exact_token_or_qualified_name(self):
+        cases = deepcopy(development_cases())
+        case = next(case for case in cases if case["id"] == "c297d045")
+        changed = _changed_path(case)
+        support = next(file for file in case["files"] if file["path"] == case["witness"]["support_path"])
+        changed["before"] += "\nowner_id = 1\n"
+        changed["after"] += "\nowner_id = 1\n"
+        support["before"] += "\nowner_id = 1\n"
+        case["witness"]["symbol"] = "owner"
+        with self.assertRaisesRegex(ValueError, "cross-file witness must bind"):
+            audit_set(cases)
+
     def test_rejects_cross_split_family_and_patch_overlap(self):
         dev = development_cases()
         sealed = sealed_stand_ins()

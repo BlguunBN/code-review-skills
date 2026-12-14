@@ -118,7 +118,11 @@ def _structural_source_signatures(files: dict) -> list[str]:
 
 
 def _contains_symbol(source: bytes | None, symbol: str) -> bool:
-    return source is not None and symbol.encode("utf-8") in source
+    if source is None:
+        return False
+    text = source.decode("utf-8")
+    boundary = r"(?<![A-Za-z0-9_$])" + re.escape(symbol) + r"(?![A-Za-z0-9_$])"
+    return re.search(boundary, text) is not None
 
 
 def _has_location(record: dict, files: dict) -> bool:
@@ -335,9 +339,9 @@ def _audit_partition(cases: object, split: str, catalog: dict) -> dict:
                 source_signatures[signature] = family
             if truth["category"] == "cross-file":
                 for signature in _structural_source_signatures(files):
-                    if signature in structural_source_signatures and structural_source_signatures[signature] != family:
-                        raise ValueError("structural source clone across families")
-                    structural_source_signatures[signature] = family
+                    if signature in structural_source_signatures and structural_source_signatures[signature] != case_id:
+                        raise ValueError("structural source clone across distinct cases")
+                    structural_source_signatures[signature] = case_id
         else:
             for signature in _source_signatures(files):
                 if signature in control_signatures and control_signatures[signature] != family:
