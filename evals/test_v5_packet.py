@@ -99,7 +99,8 @@ def packet_fixture():
         allow = ["src/guard.ts", "src/callers.ts", "src/big.ts", "src/data.ts",
                  "src/helper_a.ts", "src/lib/helper.ts"]
         yield {"args": (plan, graph, analysis, source, allow), "plan": plan,
-               "graph": graph, "analysis": analysis, "source": source, "allow": allow}
+               "graph": graph, "analysis": analysis, "source": source, "allow": allow,
+               "repo": repo, "run_dir": run_dir}
 
 
 def omission_reasons(packet):

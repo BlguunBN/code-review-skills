@@ -10,6 +10,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path, PurePosixPath
 
@@ -150,6 +151,106 @@ def collect_graph_context(ctx):
     return collect(ctx, bounded_invoke)
 
 
+def _v5_settings(config):
+    """Validate the opt-in v5 block; return None when the feature is disabled."""
+    settings = (config or {}).get("v5")
+    if settings is None:
+        return None
+    if not isinstance(settings, dict):
+        raise ValueError("v5 configuration must be an object")
+    if not settings.get("enabled"):
+        return None
+    execution = settings.get("execution", "trusted-local")
+    if execution != "trusted-local":
+        raise ValueError("v5 execution lane is not available in this build; "
+                         "only trusted-local handoff is supported")
+    graph_mode = settings.get("graph", "optional")
+    if graph_mode not in ("optional", "required", "disabled"):
+        raise ValueError("v5 graph mode must be optional, required, or disabled")
+    source_paths = settings.get("source_paths") or []
+    if not isinstance(source_paths, list) or not all(isinstance(p, str) for p in source_paths):
+        raise ValueError("v5 source_paths must be a list of strings")
+    return {"graph": graph_mode, "source_paths": source_paths}
+
+
+def _atomic_write(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def prepare_context(ctx):
+    """Build the opt-in V5 context packet for an explicitly trusted run.
+
+    Returns None when the feature is disabled (legacy runs are untouched).
+    Writes context/packet.json and context/graph-receipt.json atomically
+    under the run directory and returns the packet reference + digest.
+    """
+    settings = _v5_settings(ctx.get("config") or {})
+    if settings is None:
+        return None
+    require(ctx.get("config_source") == "explicit",
+            "v5 context requires an explicit operator --config; "
+            "auto-discovered configuration is never trusted")
+    repo = Path(ctx["repo"]).resolve()
+    run_dir = Path(ctx["run_dir"]).resolve()
+    require(not run_dir.is_relative_to(repo),
+            "v5 context requires the run directory outside the repository")
+    config_path = ctx.get("config_path")
+    config_digest = ctx.get("config_digest")
+    require(isinstance(config_digest, str) and re.fullmatch(r"[0-9a-f]{64}", config_digest or "")
+            and config_path and Path(config_path).is_file()
+            and sha256_file(config_path) == config_digest,
+            "v5 context requires a verifiable explicit operator config digest")
+    require(not Path(config_path).resolve().is_relative_to(repo) or ctx.get("config_pinned"),
+            "v5 context requires an operator config outside the repository "
+            "or a verified --config-sha256 pin")
+    plan = ctx["plan"]
+    source = ctx.get("source") or repo
+    if settings["graph"] == "disabled":
+        graph = {"status": "unavailable", "version": None, "generation": None,
+                 "edges": [], "omissions": ["graph collection disabled by operator config"]}
+    else:
+        graph = collect_graph_context(ctx)
+        if not isinstance(graph, dict):
+            graph = {"status": "unavailable", "version": None, "generation": None,
+                     "edges": [], "omissions": ["graph collection returned no result"]}
+        elif graph.get("status") not in ("complete", "partial", "unavailable"):
+            known = graph.get("omissions") if isinstance(graph.get("omissions"), list) else []
+            graph = dict(graph, status="unavailable",
+                         omissions=[*known, "graph collection status invalid"])
+    if settings["graph"] == "required" and graph.get("status") != "complete":
+        raise ValueError("v5 graph mode is required but the graph is not complete; "
+                         "refusing to hand off without mandatory graph evidence")
+    from impact import analyze
+    from review_context import pack, receipt
+    analysis = analyze(plan, source, graph)
+    packet = pack(plan, graph, analysis, source, allow=settings["source_paths"])
+    packet_receipt = receipt(graph, packet)
+    decoded = json.loads(packet.decode("utf-8"))
+    info = {"reference": "context/packet.json", "sha256": packet_receipt["packet_sha256"],
+            "status": decoded.get("graph_status") or graph.get("status"),
+            "mode": decoded.get("mode"), "omissions": decoded.get("omissions") or []}
+    _atomic_write(run_dir / "context" / "packet.json", packet)
+    receipt_doc = {"packet_sha256": packet_receipt["packet_sha256"],
+                   "generation": packet_receipt["generation"],
+                   "graph_status": info["status"], "graph_version": decoded.get("graph_version")}
+    _atomic_write(run_dir / "context" / "graph-receipt.json",
+                  json.dumps(receipt_doc, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+    return info
+
+
 def executable_prefix(name, config):
     override = (config.get("executables") or {}).get(name)
     if isinstance(override, list):
@@ -282,11 +383,19 @@ def do_run(args):
     repo = Path(args.repo).resolve()
     source = _workspace.materialize(repo, plan, run_dir)
     budgets = config.get("budgets") or {}
+    context_info = prepare_context({"repo": repo, "source": source, "run_dir": run_dir,
+                                    "config": config, "plan": plan, "config_source": config_source,
+                                    "config_path": config_path, "config_digest": (sha256_file(Path(config_path)) if config_path else None),
+                                    "config_pinned": bool(getattr(args, "config_sha256", None))})
+    sched_mode = plan["mode"]
+    if context_info and context_info.get("mode") in ("FAST", "STANDARD", "DEEP", "ARCHITECTURE"):
+        order = ("FAST", "STANDARD", "DEEP", "ARCHITECTURE")
+        sched_mode = max((plan["mode"], context_info["mode"]), key=order.index)
     found = preflight(config)
     versions = {name: tool["version"] for name, tool in found["tools"].items()}
     commands_config = config.get("commands") or {}
     check_ids = list(plan["required_checks"])
-    if plan["mode"] in ("STANDARD", "DEEP"):
+    if sched_mode in ("STANDARD", "DEEP") or (sched_mode == "ARCHITECTURE" and plan["mode"] != "ARCHITECTURE"):
         for check_id in plan["suggested_checks"]:
             tool_name, _argv, _parser = scanner_command(check_id, {"config": config, "versions": versions,
                                                                    "repo": repo, "source": source,
@@ -300,10 +409,20 @@ def do_run(args):
            "ai_timeout": int(budgets.get("ai_timeout_seconds", 1800)), "config_sha256": config_sha256,
            "implementation_sha256": implementation_fingerprint(),
            "ruleset_sha256s": ruleset_sha256s(config, repo, source),
-           "canonical": True, "verify_after": True}
+           "canonical": True, "verify_after": True,
+           "packet_sha256": (context_info or {}).get("sha256")}
     state = load_json(run_dir / "state.json")
     state["config_sha256"] = config_sha256
     state["config_source"] = config_source
+    if context_info:
+        state["v5_context"] = {**context_info, "graph_reference": "context/graph-receipt.json",
+                               "policy_id": plan.get("policy_id")}
+        state["reviews_ingested"] = [r for r in state.get("reviews_ingested", [])
+                                      if r.get("packet_sha256") == context_info["sha256"]]
+    else:
+        state.pop("v5_context", None)
+        state["reviews_ingested"] = [r for r in state.get("reviews_ingested", [])
+                                      if not r.get("packet_sha256")]
     state.pop("attestation_verified", None)
     notes = []
     for check_id in check_ids:

@@ -56,12 +56,24 @@ def executable_identity(parts):
     return resolved, digest.hexdigest()
 
 
+def _bound_inputs(tool, tool_version, identity, ctx):
+    """Single constructor for step input binding (bind + reuse must agree)."""
+    plan = ctx.get("plan") or {}
+    return {"plan_id": plan.get("plan_id"), "snapshot": plan.get("snapshot"), "tool": tool,
+            "tool_version": tool_version, "executable_sha256": identity,
+            "config_sha256": ctx.get("config_sha256"), "implementation_sha256": ctx.get("implementation_sha256"),
+            "ruleset_sha256": (ctx.get("ruleset_sha256s") or {}).get(tool),
+            "policy_id": plan.get("policy_id"), "packet_sha256": ctx.get("packet_sha256")}
+
+
 def bind_step(step, executable, ctx):
     plan = ctx.get("plan") or {}
     step.data["plan_id"] = plan.get("plan_id")
     step.data["snapshot_id"] = plan.get("snapshot_id")
     step.data["config_sha256"] = ctx.get("config_sha256")
     step.data["implementation_sha256"] = ctx.get("implementation_sha256")
+    step.data["policy_id"] = plan.get("policy_id")
+    step.data["packet_sha256"] = ctx.get("packet_sha256")
     if isinstance(executable, (list, tuple)):
         parts = [str(part) for part in executable]
     else:
@@ -73,10 +85,7 @@ def bind_step(step, executable, ctx):
     resolved, identity = executable_identity(parts)
     step.data["executable_parts"] = resolved
     step.data["executable_sha256"] = identity
-    bound = {"plan_id": plan.get("plan_id"), "snapshot": plan.get("snapshot"), "tool": step.data["tool"],
-             "tool_version": step.data["tool_version"], "executable_sha256": identity,
-             "config_sha256": step.data["config_sha256"], "implementation_sha256": step.data["implementation_sha256"],
-             "ruleset_sha256": (ctx.get("ruleset_sha256s") or {}).get(step.data["tool"])}
+    bound = _bound_inputs(step.data["tool"], step.data["tool_version"], identity, ctx)
     step.data["inputs_sha256"] = hashlib.sha256(
         json.dumps(bound, sort_keys=True, separators=(",", ":"), default=str).encode()).hexdigest()
     return step
@@ -87,10 +96,7 @@ def expected_inputs_sha256(step, ctx):
     fresh_prefix = executable_prefix(step["tool"], ctx.get("config") or {})
     parts = list(fresh_prefix) if fresh_prefix else (step.get("executable_parts") or [step["tool"]])
     _resolved, identity = executable_identity(parts)
-    bound = {"plan_id": plan.get("plan_id"), "snapshot": plan.get("snapshot"), "tool": step["tool"],
-             "tool_version": ctx["versions"].get(step["tool"]) or "unknown", "executable_sha256": identity,
-             "config_sha256": ctx.get("config_sha256"), "implementation_sha256": ctx.get("implementation_sha256"),
-             "ruleset_sha256": (ctx.get("ruleset_sha256s") or {}).get(step["tool"])}
+    bound = _bound_inputs(step["tool"], ctx["versions"].get(step["tool"]) or "unknown", identity, ctx)
     return identity, hashlib.sha256(
         json.dumps(bound, sort_keys=True, separators=(",", ":"), default=str).encode()).hexdigest()
 

@@ -68,6 +68,8 @@ def _run_ai_review_inner(kind, ctx):
         tool = "deepsec"
     step = Step(f"review:{kind}", tool, ctx["versions"].get(tool))
     bind_step(step, argv, ctx)
+    if ctx.get("packet_sha256"):
+        step.data["context_delivery"] = "unsupported"
     step.data["scope_base"] = plan_snapshot["base"]
     step.data["scope_head"] = plan_snapshot["head"]
     result = run_process(argv, source, ctx["ai_timeout"])
