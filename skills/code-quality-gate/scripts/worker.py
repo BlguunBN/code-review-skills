@@ -392,5 +392,14 @@ def policy_from_config(config):
         "entrypoints": section.get("entrypoints") or dict(_DEFAULT_ENTRYPOINTS),
         "versions": section.get("versions") or {},
         "bundle": v5.get("bundle"),
+        "database_tools": section.get("database_tools"),
+        "schema_before": section.get("schema_before"),
+        "schema_after": section.get("schema_after"),
+        "migrations": section.get("migrations"),
+        "roles": section.get("roles"),
+        "harness": section.get("harness"),
+        "project_ref": (section.get("project_ref") or config.get("project_ref")
+                        or ((config.get("supabase") or {}).get("project_ref")
+                            if isinstance(config.get("supabase"), dict) else None)),
     }
     return policy

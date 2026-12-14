@@ -143,6 +143,11 @@ def manifest_entry(step):
     entry["receipt_image"] = receipt.get("image")
     entry["receipt_context_sha256"] = receipt.get("context_sha256")
     entry["receipt_config_sha256"] = receipt.get("config_sha256")
+    database = data if isinstance(data, dict) else step
+    entry["database_proof_sha256"] = database.get("database_proof_sha256")
+    _expected = database.get("database_expected")
+    entry["database_expected_sha256"] = (hashlib.sha256(json.dumps(_expected, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+                                         if isinstance(_expected, dict) else None)
     return entry
 
 

@@ -66,6 +66,7 @@ def runtime_names():
         "execution_policy.py",
         "worker.py",
         "receipts.py",
+        "db_evidence.py",
         "verify-report.py",
         "store.py",
         "runners.py",

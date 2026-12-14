@@ -20,6 +20,7 @@ import hashlib
 import hmac
 import importlib.util
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -30,6 +31,7 @@ spec.loader.exec_module(review)
 
 SEVERITY_RANK = review.SEVERITY_ORDER
 
+import db_evidence
 import receipts
 
 
@@ -144,6 +146,7 @@ def _main(argv=None):
     manifest_doc = state_doc.get("execution_manifest") if isinstance(state_doc, dict) else None
     rec_by_reference = {}
     step_id_by_reference = {}
+    proof_artifacts = {}
     if isinstance(steps, dict):
         for step_id, step in steps.items():
             if not isinstance(step, dict):
@@ -199,7 +202,80 @@ def _main(argv=None):
         for artifact in doc.get("artifacts", []) if isinstance(doc, dict) else []:
             if isinstance(artifact, dict) and artifact.get("reference"):
                 receipt_refs.add(artifact["reference"])
+                if artifact.get("kind") == "database-proof":
+                    if job_id in proof_artifacts:
+                        fail("multiple database-proof artifacts in receipt")
+                    proof_artifacts[job_id] = (artifact["reference"], artifact.get("sha256"))
     receipt_refs.discard(None)
+    db_verified_refs = set()
+
+    db_by_step = {}
+    if isinstance(steps, dict):
+        for step_id, _step in steps.items():
+            if not isinstance(_step, dict):
+                continue
+            _data = _step.get("data") if isinstance(_step.get("data"), dict) else _step
+            if _data.get("database_proof_sha256"):
+                db_by_step[step_id] = _data
+    if isinstance(manifest_doc, dict):
+        for entry_id, entry in manifest_doc.items():
+            if not isinstance(entry, dict) or not entry.get("database_proof_sha256"):
+                continue
+            data = db_by_step.get(entry_id)
+            if data is None:
+                fail(f"database-bound execution {entry_id} lacks a database proof record")
+            match = re.match(r"^raw/jobs/([^/]+)/receipt\.json$", entry.get("receipt_reference") or "")
+            job_id = match.group(1) if match else None
+            artifact = proof_artifacts.get(job_id) if job_id else None
+            if artifact is None:
+                fail(f"database-bound execution {entry_id} lacks a receipt database-proof artifact")
+            if data.get("database_proof_reference") != artifact[0]:
+                fail(f"database-bound execution {entry_id} proof reference does not match its receipt")
+            try:
+                proof_bytes = confined_artifact(run_dir, data["database_proof_reference"]).read_bytes()
+                proof = json.loads(proof_bytes.decode("utf-8"))
+                expected = data.get("database_expected")
+                if not isinstance(expected, dict):
+                    fail(f"database-bound execution {entry_id} lacks a database proof record")
+                expected_sha = hashlib.sha256(json.dumps(expected, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+                proof_sha = hashlib.sha256(proof_bytes).hexdigest()
+                if proof_sha != artifact[1] or proof_sha != entry["database_proof_sha256"] or expected_sha != entry.get("database_expected_sha256"):
+                    fail(f"database-bound execution {entry_id} proof digest does not match the execution manifest")
+                db_evidence.verify_database(proof, expected)
+            except db_evidence.ProofError as error:
+                if error.kind not in ("unauthorized", "misdeclared"):
+                    fail(f"database proof verification failed: {error}")
+                _refs = (entry_id, f"{entry_id}/run-1", f"{entry.get('tool')}/{entry_id}")
+                _checks = report.get("checks", []) if isinstance(report, dict) else []
+                _rule = ("database-policy-unauthorized-access" if error.kind == "unauthorized"
+                         else "database-policy-access-denied")
+                _expected_fp = review.gate.finding_id(
+                    {"rule": _rule, "path": "supabase/migrations", "symbol": error.assertion})
+                _report_fps = ({item.get("fingerprint") for item in report.get("findings", [])
+                                if isinstance(item, dict)} if isinstance(report, dict) else set())
+
+                def _db_outcome_ok(check):
+                    if not isinstance(check, dict) or not isinstance(check.get("execution"), dict):
+                        return False
+                    ex = check["execution"]
+                    if ex.get("tool") != entry.get("tool") or ex.get("reference") not in _refs:
+                        return False
+                    if ex.get("outcome") == "failed":
+                        return True
+                    if ex.get("outcome") != "findings":
+                        return False
+                    _finding = next((item for item in report.get("findings", [])
+                                     if isinstance(item, dict) and item.get("fingerprint") == _expected_fp), None)
+                    return (_finding is not None and _finding.get("state") == "confirmed"
+                            and _finding.get("severity") == "high" and _finding.get("category") == "security"
+                            and _finding.get("blocking") is True
+                            and _expected_fp in (check.get("finding_refs") or []))
+
+                if not any(_db_outcome_ok(c) for c in _checks):
+                    fail(f"database proof verification failed: {error}")
+            except (ValueError, OSError, KeyError, TypeError, UnicodeDecodeError) as error:
+                fail(f"database proof verification failed: {error}")
+            db_verified_refs.update((entry_id, f"{entry_id}/run-1", f"{entry.get('tool')}/{entry_id}"))
 
     findings = {item["fingerprint"]: item for item in report.get("findings", [])}
     accepted = set(args.accept_unvalidated)
@@ -319,7 +395,18 @@ def _main(argv=None):
                                           for boundary in item.get("boundaries", [])}
                         if reported_pairs and not reported_pairs <= evidence_pairs:
                             fail(f"{reference} reported boundary coverage exceeds coverage records in tool evidence")
-            elif reference in accepted:
+            elif reference in accepted or reference in db_verified_refs:
+                if reference in db_verified_refs and reference not in accepted:
+                    if not execution.get("artifacts"):
+                        fail(f"{reference} has no artifacts; an empty accepted execution cannot attest")
+                    for artifact in execution.get("artifacts", []):
+                        path = confined_artifact(run_dir, artifact["reference"])
+                        if not path.is_file():
+                            fail(f"{reference} artifact {artifact['reference']} is missing")
+                        if hashlib.sha256(path.read_bytes()).hexdigest() != artifact["sha256"]:
+                            fail(f"{reference} artifact {artifact['reference']} hash mismatch")
+                    verified.append(reference)
+                    continue
                 if not execution.get("artifacts"):
                     fail(f"{reference} has no artifacts; an empty accepted execution cannot attest")
                 if not tool or not execution.get("tool_version"):

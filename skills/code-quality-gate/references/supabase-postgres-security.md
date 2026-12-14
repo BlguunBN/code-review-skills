@@ -96,3 +96,23 @@ earlier database evidence. Run authorization tests only against an
 isolated local database built from that migration set. Never attribute
 a lint, advisor, or pgTAP result to a candidate whose migration digest
 differs from the planned snapshot.
+
+In the V5 restricted lane, `database-policy-tests` runs against a fresh
+disposable database instance inside the isolated worker job — never a linked
+project and never a live connection string. The supervisor pins the worker
+image, the ordered migration inventory, the expected schema hashes from the
+trusted schema exporter (captured before and after migrations), and the
+test/exporter tool digests. Authorization assertions execute as
+non-privileged, non-owner roles under distinct principals from the schema
+owner: same-tenant access must be allowed, cross-tenant and unauthenticated
+access must be denied, and every assertion reports an explicit outcome.
+The instance records its identity and is destroyed on every exit path. The
+resulting database proof is finalized outside the worker as a protected
+receipt artifact and anchored in the execution manifest; the attester
+recomputes its digest and re-verifies it before signing. A missing or
+inconsistent proof is INCOMPLETE, an observed unauthorized access is a
+failure, and endpoint-only evidence cannot prove the absence of transient
+schema drift. Operator configuration supplies the pinned inputs under the
+`worker` section: `database_tools` (`test`/`exporter` digests),
+`schema_before`, `schema_after`, `migrations`, `roles`, `harness`, and
+`project_ref` (rejected in this lane).

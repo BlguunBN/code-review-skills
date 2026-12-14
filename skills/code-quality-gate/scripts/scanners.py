@@ -23,6 +23,7 @@ from review_findings import (
     generic_parse, occurrence_id, load_json, make_finding, map_severity, merge_finding, parse_deepsec, parse_gitleaks,
     parse_openqodex, parse_osv, parse_semgrep, parse_zizmor, relpath, sha256_file, union_occurrences, write_json,
 )
+import db_evidence
 import execution_policy
 import receipts
 import worker
@@ -170,13 +171,29 @@ def execute_scanner(check_id, tool_name, argv, parser, ctx):
     worker_policy = ctx.get("worker")
     worker_scratch = None
     receipt_rec = None
+    db_job = None
+    db_rec = None
     if worker_policy is not None:
         job = None
         try:
-            job = _worker_job(f"scan-{check_id}", argv, source, ctx, worker_policy, ctx["timeout"])
+            if check_id == "database-policy-tests":
+                if [str(part) for part in argv] != ["supabase", "test", "db"]:
+                    raise ValueError("custom database-policy-tests overrides are rejected in the restricted lane")
+                db_job = db_evidence.database_job(ctx.get("plan") or {}, worker_policy)
+                db_job["scratch"] = str(Path(ctx["run_dir"]) / "v5-scratch" / "database-policy-tests")
+                Path(db_job["scratch"]).mkdir(parents=True, exist_ok=True)
+                try:
+                    db_job["timeout"] = max(1, min(int(ctx["timeout"]), worker.MAX_TIMEOUT))
+                except (TypeError, ValueError):
+                    db_job["timeout"] = worker.MAX_TIMEOUT
+                job = db_job
+                (Path(db_job["scratch"]) / "db-job.json").write_text(
+                    json.dumps(db_job, sort_keys=True, separators=(",", ":")), encoding="utf-8")
+            else:
+                job = _worker_job(f"scan-{check_id}", argv, source, ctx, worker_policy, ctx["timeout"])
             worker_scratch = Path(job["scratch"])
             result = worker.execute(job, worker_policy)
-        except (ValueError, OSError) as error:
+        except (ValueError, OSError, TypeError) as error:
             result = {"exit_code": None, "stdout": b"", "stderr": b"", "seconds": 0.0,
                       "error": str(error)}
         if job is not None and not result["error"]:
@@ -204,6 +221,59 @@ def execute_scanner(check_id, tool_name, argv, parser, ctx):
                                "config_sha256": identity["config_sha256"]}
             except (ValueError, OSError) as error:
                 result = dict(result, error=f"receipt finalization failed: {error}")
+        if db_job is not None and not result["error"] and receipt_rec is not None:
+            proof_matches = [a for a in finalized.get("artifacts", [])
+                             if isinstance(a, dict) and a.get("kind") == "database-proof"]
+            proof_artifact = proof_matches[0] if len(proof_matches) == 1 else None
+            if len(proof_matches) > 1:
+                result = dict(result, error="database proof missing or invalid: multiple database-proof artifacts")
+            elif proof_artifact is None:
+                result = dict(result, error="database proof missing or invalid: no database-proof artifact")
+            else:
+                try:
+                    proof_bytes = (Path(ctx["run_dir"]) / proof_artifact["reference"]).read_bytes()
+                    proof = json.loads(proof_bytes.decode("utf-8"))
+                    db_evidence.verify_database(proof, db_job["expected"])
+                except db_evidence.ProofError as error:
+                    if error.kind in ("unauthorized", "misdeclared"):
+                        rule = ("database-policy-unauthorized-access" if error.kind == "unauthorized"
+                                else "database-policy-access-denied")
+                        match = re.search(r"assertion outcome mismatch: (.+?) \(", str(error))
+                        name = error.assertion or (match.group(1) if match else "database-policy")
+                        log = ctx["raw_dir"] / f"{check_id}.log"
+                        log.write_bytes(result["stdout"] + b"\n--- stderr ---\n" + result["stderr"])
+                        step = Step(check_id, tool_name, ctx["versions"].get(tool_name))
+                        bind_step(step, list(argv) if argv else tool_name, ctx)
+                        step.data["execution_lane"] = "restricted-worker"
+                        step.data["worker_image"] = worker_policy.get("image")
+                        step.data["receipt"] = receipt_rec
+                        step.data["database_proof_sha256"] = hashlib.sha256(proof_bytes).hexdigest()
+                        step.data["database_proof_reference"] = proof_artifact["reference"]
+                        step.data["database_expected"] = db_job["expected"]
+                        step.data["outcome"] = "findings"
+                        step.data["exit_code"] = result["exit_code"]
+                        step.data["seconds"] = result["seconds"]
+                        finding = make_finding(rule, "supabase/migrations", name, 1,
+                                               title=f"Disposable database assertion violated: {name}",
+                                               impact=("Cross-tenant or unauthenticated database access was allowed by policy." if rule == "database-policy-unauthorized-access" else "A database access that policy should allow was denied."),
+                                               evidence=f"Disposable database proof assertion {name} violated its expected outcome.",
+                                               remediation="Fix the row-level security policy or grants and re-run the disposable database proof.",
+                                               severity="high", category="security",
+                                               source="database-policy-tests")
+                        finding["state"] = "confirmed"
+                        step.data["findings"] = [finding]
+                        step.data["raw_count"] = 1
+                        step.data["merged"] = 0
+                        return store_step(step, ctx["run_dir"], [log])
+                    result = dict(result, error=f"database proof missing or invalid: {error}")
+                except ValueError as error:
+                    result = dict(result, error=f"database proof missing or invalid: {error}")
+                except (OSError, UnicodeDecodeError, TypeError) as error:
+                    result = dict(result, error=f"database proof missing or invalid: {error}")
+                else:
+                    db_rec = {"database_proof_sha256": hashlib.sha256(proof_bytes).hexdigest(),
+                              "database_proof_reference": proof_artifact["reference"],
+                              "database_expected": db_job["expected"]}
         if not result["error"] and worker_scratch is not None and (worker_scratch / "raw").is_dir():
             try:
                 _copyback_tree(worker_scratch / "raw", ctx["raw_dir"])
@@ -214,6 +284,8 @@ def execute_scanner(check_id, tool_name, argv, parser, ctx):
             bind_step(step, list(argv) if argv else tool_name, ctx)
             step.data["execution_lane"] = "restricted-worker"
             step.data["worker_image"] = worker_policy.get("image")
+            if receipt_rec is not None:
+                step.data["receipt"] = receipt_rec
             step.data["exit_code"] = result["exit_code"]
             step.data["seconds"] = result["seconds"]
             step.data["status_note"] = f"worker execution unavailable: {result['error']}"
@@ -229,6 +301,8 @@ def execute_scanner(check_id, tool_name, argv, parser, ctx):
         step.data["worker_image"] = worker_policy.get("image")
     if receipt_rec is not None:
         step.data["receipt"] = receipt_rec
+    if db_rec is not None:
+        step.data.update(db_rec)
     step.data["exit_code"] = result["exit_code"]
     step.data["seconds"] = result["seconds"]
     log = ctx["raw_dir"] / f"{check_id}.log"
@@ -292,7 +366,7 @@ def execute_scanner(check_id, tool_name, argv, parser, ctx):
             step.data["status_note"] = "zizmor reported findings by exit code but JSON had none"
     else:
         step.data["outcome"] = "failed"
-    if tool_name == "supabase" and step.data.get("outcome") in ("passed", "findings"):
+    if tool_name == "supabase" and step.data.get("outcome") in ("passed", "findings") and db_rec is None:
         hook = ((ctx["config"].get("supabase") or {}).get("schema_identity_command"))
         if hook:
             hook_argv = [str(a).replace("{source}", str(source)).replace("{repo}", str(source))
