@@ -116,3 +116,20 @@ schema drift. Operator configuration supplies the pinned inputs under the
 `worker` section: `database_tools` (`test`/`exporter` digests),
 `schema_before`, `schema_after`, `migrations`, `roles`, `harness`, and
 `project_ref` (rejected in this lane).
+
+## V5 isolation qualification
+
+Before claiming isolation for a restricted deployment, run the opt-in
+qualification command with an approved operator policy:
+
+```
+python evals/check_v5_isolation.py --policy PATH
+```
+
+It prints the qualification result as JSON and exits `0` only on a
+complete proof, `1` on a failed assertion, and `2` when the policy is
+unavailable. Qualification is never enabled automatically from fixture
+tests. Operator configuration supplies the pinned inputs under the
+`worker` section: `database_tools` (`test`/`exporter` digests),
+`schema_before`, `schema_after`, `migrations`, `roles`, `harness`, and
+`project_ref` (rejected in this lane).

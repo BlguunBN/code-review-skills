@@ -14,6 +14,9 @@ is base64. Unknown kinds, repeated/out-of-order sequences, malformed
 frames, frames after ``final``, and streams over the 8 MiB cap are
 rejected with the artifacts dropped. Decoded ``log`` payloads become the
 result stdout; ``artifact`` payloads are returned as artifact records.
+Artifact frames may carry an optional ``artifact_kind`` (validated against
+the receipts kind pattern, default ``artifact``) naming the artifact
+subtype (e.g. ``database-proof``).
 
 Stdlib only. Requires Python 3.11+.
 """
@@ -31,6 +34,7 @@ from pathlib import Path
 
 KINDS = {"capture", "execute"}
 FRAME_KINDS = {"artifact", "log", "final"}
+_ARTIFACT_KIND = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 STREAM_CAP = 8 * 1024 * 1024
 MAX_TIMEOUT = 1800
 _DEFAULT_ENTRYPOINTS = {"capture": "/opt/reviewgate/capture", "execute": "/opt/reviewgate/run"}
@@ -290,6 +294,10 @@ def _parse_frames(stdout):
         kind, seq, payload = record.get("kind"), record.get("seq"), record.get("payload", "")
         if kind not in FRAME_KINDS:
             raise ValueError(f"worker frame kind is not allowlisted: {kind!r}")
+        if "artifact_kind" in record:
+            _kind_value = record["artifact_kind"]
+            if not isinstance(_kind_value, str) or _kind_value in ("log", "final") or not _ARTIFACT_KIND.fullmatch(_kind_value):
+                raise ValueError("worker frame artifact kind is invalid")
         if type(seq) is not int or seq != expected:
             raise ValueError("worker frame sequence is repeated or out of order")
         if not isinstance(payload, str):
@@ -304,7 +312,10 @@ def _parse_frames(stdout):
         elif kind == "log":
             logs.append(data)
         else:
-            artifacts.append({"kind": kind, "seq": seq, "data": data})
+            artifact_kind = record.get("artifact_kind", "artifact")
+            if not isinstance(artifact_kind, str) or artifact_kind in ("log", "final") or not _ARTIFACT_KIND.fullmatch(artifact_kind):
+                raise ValueError("worker frame artifact kind is invalid")
+            artifacts.append({"kind": artifact_kind, "seq": seq, "data": data})
     if not seen_final:
         raise ValueError("worker stream ended without a final frame")
     return b"".join(logs), artifacts

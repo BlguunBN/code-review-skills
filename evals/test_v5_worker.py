@@ -211,6 +211,39 @@ class ExecuteTests(unittest.TestCase):
         self.assertIsNotNone(result["error"])
         self.assertEqual(result["artifacts"], [])
 
+    def test_artifact_kind_preserved(self):
+        payload = base64.b64encode(b"PROOF").decode()
+        stdout = (json.dumps({"kind": "artifact", "seq": 0,
+                              "artifact_kind": "database-proof",
+                              "payload": payload}) + "\n").encode() + frame("final", 1) + b"\n"
+        result = self._execute_with_stdout(stdout)
+        self.assertIsNone(result["error"])
+        self.assertEqual(result["artifacts"][0]["kind"], "database-proof")
+
+    def test_artifact_kind_invalid_rejected(self):
+        payload = base64.b64encode(b"x").decode()
+        stdout = (json.dumps({"kind": "artifact", "seq": 0,
+                              "artifact_kind": "../evil",
+                              "payload": payload}) + "\n").encode() + frame("final", 1) + b"\n"
+        result = self._execute_with_stdout(stdout)
+        self.assertIsNotNone(result["error"])
+        self.assertEqual(result["artifacts"], [])
+
+    def test_artifact_kind_defaults_to_artifact(self):
+        stdout = frame("artifact", 0, b"x") + b"\n" + frame("final", 1) + b"\n"
+        result = self._execute_with_stdout(stdout)
+        self.assertIsNone(result["error"])
+        self.assertEqual(result["artifacts"][0]["kind"], "artifact")
+
+    def test_artifact_kind_reserved_rejected(self):
+        payload = base64.b64encode(b"x").decode()
+        stdout = (json.dumps({"kind": "artifact", "seq": 0,
+                              "artifact_kind": "log",
+                              "payload": payload}) + "\n").encode() + frame("final", 1) + b"\n"
+        result = self._execute_with_stdout(stdout)
+        self.assertIsNotNone(result["error"])
+        self.assertEqual(result["artifacts"], [])
+
     def test_timeout_reported_and_cleanup_attempted(self):
         cleaned = []
         def invoker(argv, stdin_bytes, timeout):

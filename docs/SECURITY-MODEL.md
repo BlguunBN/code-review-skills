@@ -65,3 +65,11 @@ Verification is detection, not isolation. For strict enforcement against hostile
 - An operator who accepts unvalidated executions weakens strict claims. Every acceptance lands in the override log when `--override-log` is set.
 - A compromised attestation key breaks provenance. Protect keys outside candidate reach.
 - Tools other than the installed set stay unverified until exercised locally.
+
+## V5 isolation qualification
+
+Before claiming restricted-lane isolation for a deployment, run
+`python evals/check_v5_isolation.py --policy PATH` with an approved
+operator policy. It exits `0` only on a complete proof, `1` on a failed
+assertion, and `2` when the policy is unavailable. Qualification is never
+enabled automatically from fixture tests.
