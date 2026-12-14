@@ -20,6 +20,7 @@ from review_findings import (
     generic_parse, occurrence_id, load_json, make_finding, map_severity, merge_finding, parse_deepsec, parse_gitleaks,
     parse_openqodex, parse_osv, parse_semgrep, parse_zizmor, relpath, sha256_file, union_occurrences, write_json,
 )
+import execution_policy
 import review_workspace as _workspace
 from runners import executable_prefix, run_process
 from scanners import Step, bind_step, discard_copy, disposable_copy, store_step
@@ -34,6 +35,9 @@ def _job_error_step(kind, ctx, message):
 
 
 def run_ai_review(kind, ctx):
+    policy, applies = execution_policy.context_policy(ctx)
+    if applies and not execution_policy.authorize(policy, "investigate"):
+        return _job_error_step(kind, ctx, "execution policy does not authorize model review")
     job_source = None
     try:
         job_source = disposable_copy(ctx, f"review-{kind}")
@@ -73,7 +77,7 @@ def _run_ai_review_inner(kind, ctx):
         step.data["context_delivery"] = "unsupported"
     step.data["scope_base"] = plan_snapshot["base"]
     step.data["scope_head"] = plan_snapshot["head"]
-    result = run_process(argv, source, ctx["ai_timeout"])
+    result = run_process(argv, source, ctx["ai_timeout"], scratch=ctx.get("scratch_dir"))
     step.data["exit_code"] = result["exit_code"]
     step.data["seconds"] = result["seconds"]
     log.write_bytes(result["stdout"] + b"\n--- stderr ---\n" + result["stderr"])

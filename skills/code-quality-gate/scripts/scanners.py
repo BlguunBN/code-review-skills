@@ -22,6 +22,7 @@ from review_findings import (
     generic_parse, occurrence_id, load_json, make_finding, map_severity, merge_finding, parse_deepsec, parse_gitleaks,
     parse_openqodex, parse_osv, parse_semgrep, parse_zizmor, relpath, sha256_file, union_occurrences, write_json,
 )
+import execution_policy
 import review_workspace as _workspace
 from runners import executable_prefix, run_process
 from store import CHECK_TO_TOOL, TOOL_SPECS, require, say
@@ -105,12 +106,20 @@ def expected_inputs_sha256(step, ctx):
 
 
 def execute_scanner(check_id, tool_name, argv, parser, ctx):
+    policy, applies = execution_policy.context_policy(ctx)
+    if applies and not execution_policy.authorize(policy, "test"):
+        step = Step(check_id, tool_name, ctx["versions"].get(tool_name))
+        bind_step(step, list(argv) if argv else tool_name, ctx)
+        step.data["status_note"] = "execution policy does not authorize scanner execution"
+        log = ctx["raw_dir"] / f"{check_id}.log"
+        log.write_text("execution policy does not authorize scanner execution\n", encoding="utf-8")
+        return store_step(step, ctx["run_dir"], [log])
     source = ctx.get("source") or ctx["repo"]
     out_json = ctx["raw_dir"] / f"{check_id}.json"
     out_json.unlink(missing_ok=True)
     argv = [str(a).replace("{raw}", str(out_json)).replace("{repo}", str(source)).replace("{source}", str(source))
             for a in argv]
-    result = run_process(argv, source, ctx["timeout"])
+    result = run_process(argv, source, ctx["timeout"], scratch=ctx.get("scratch_dir"))
     step = Step(check_id, tool_name, ctx["versions"].get(tool_name))
     bind_step(step, list(argv) if argv else tool_name, ctx)
     step.data["exit_code"] = result["exit_code"]
@@ -181,7 +190,7 @@ def execute_scanner(check_id, tool_name, argv, parser, ctx):
         if hook:
             hook_argv = [str(a).replace("{source}", str(source)).replace("{repo}", str(source))
                          .replace("{raw}", str(out_json)) for a in hook]
-            hook_result = run_process(hook_argv, source, ctx["timeout"])
+            hook_result = run_process(hook_argv, source, ctx["timeout"], scratch=ctx.get("scratch_dir"))
             if hook_result["error"] or hook_result["exit_code"] != 0:
                 step.data["outcome"] = "error"
                 step.data["findings"] = []

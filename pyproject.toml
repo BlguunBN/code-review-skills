@@ -62,6 +62,7 @@ py-modules = ["reviewgate"]
     "skills/code-quality-gate/scripts/impact.py",
     "skills/code-quality-gate/scripts/review_context.py",
     "skills/code-quality-gate/scripts/run_guard.py",
+    "skills/code-quality-gate/scripts/execution_policy.py",
     "skills/code-quality-gate/scripts/runners.py",
     "skills/code-quality-gate/scripts/scanners.py",
     "skills/code-quality-gate/scripts/store.py",

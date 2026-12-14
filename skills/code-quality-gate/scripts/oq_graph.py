@@ -58,13 +58,13 @@ def validate_generation(expected, actual):
     return None
 
 
-def bounded_invoke(argv, cwd, timeout):
+def bounded_invoke(argv, cwd, timeout, scratch=None):
     """Run a graph command with concurrent pipe drains and a combined 1 MiB cap."""
     from runners import _child_env, _kill_group
 
     started = time.monotonic()
     kwargs = {"cwd": str(cwd), "stdin": subprocess.DEVNULL, "stdout": subprocess.PIPE,
-              "stderr": subprocess.PIPE, "env": _child_env()}
+              "stderr": subprocess.PIPE, "env": _child_env(scratch=scratch)}
     if os.name == "nt":
         kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
     else:
@@ -251,7 +251,8 @@ def _base_graph_copy(ctx, deadline=None):
             raise GraphError("30 second graph collection budget exhausted during base copy")
         try:
             return subprocess.run(argv, capture_output=True, check=False, timeout=timeout,
-                                  stdin=subprocess.DEVNULL, env=_child_env())
+                                  stdin=subprocess.DEVNULL,
+                                  env=_child_env(scratch=ctx.get("scratch_dir")))
         except subprocess.TimeoutExpired as error:
             raise GraphError("base graph copy command timed out") from error
 

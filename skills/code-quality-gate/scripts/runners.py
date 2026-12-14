@@ -27,6 +27,7 @@ from review_findings import (
     generic_parse, occurrence_id, load_json, make_finding, map_severity, merge_finding, parse_deepsec, parse_gitleaks,
     parse_openqodex, parse_osv, parse_semgrep, parse_zizmor, relpath, sha256_file, union_occurrences, write_json,
 )
+import execution_policy
 import store
 from store import (
     CHECK_TO_TOOL, SUPPORTED_VERSIONS, TOOL_SPECS, assemble, coverage_entries_from_records,
@@ -61,6 +62,7 @@ def runtime_names():
         "impact.py",
         "review_context.py",
         "run_guard.py",
+        "execution_policy.py",
         "verify-report.py",
         "store.py",
         "runners.py",
@@ -105,13 +107,18 @@ _CHILD_ENV_ALLOWLIST = {
 }
 
 
-def _child_env(env=None):
+def _child_env(env=None, scratch=None):
     """Scrubbed environment for tool children. Secrets never inherit.
 
     Extra names pass only when the operator lists them in
     REVIEWGATE_CHILD_ENV_PASSTHROUGH (comma separated). FAKE_* test knobs
-    pass so the fixture tools keep working under the test suite.
+    pass so the fixture tools keep working under the test suite. When a
+    scratch directory is given (V5 trusted-local runs), the strict
+    execution_policy environment applies instead: no FAKE_*, no ambient
+    Git overrides, and signing keys never reach tool children.
     """
+    if scratch is not None:
+        return execution_policy.child_env(os.environ if env is None else env, scratch)
     passthrough = {name.strip() for name in os.environ.get("REVIEWGATE_CHILD_ENV_PASSTHROUGH", "").split(",") if name.strip()}
     source = os.environ if env is None else env
     scrubbed = {}
@@ -121,9 +128,9 @@ def _child_env(env=None):
     return scrubbed
 
 
-def run_process(argv, cwd, timeout, env=None):
+def run_process(argv, cwd, timeout, env=None, scratch=None):
     started = time.monotonic()
-    kwargs = {"cwd": str(cwd), "stdout": subprocess.PIPE, "stderr": subprocess.PIPE, "env": _child_env(env)}
+    kwargs = {"cwd": str(cwd), "stdout": subprocess.PIPE, "stderr": subprocess.PIPE, "env": _child_env(env, scratch)}
     if os.name == "nt":
         kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
     else:
@@ -149,7 +156,8 @@ def run_process(argv, cwd, timeout, env=None):
 def collect_graph_context(ctx):
     """Run the qualified local graph adapter with its bounded process runner."""
     from oq_graph import bounded_invoke, collect
-    return collect(ctx, bounded_invoke)
+    scratch = ctx.get("scratch_dir") if isinstance(ctx, dict) else None
+    return collect(ctx, lambda argv, cwd, timeout: bounded_invoke(argv, cwd, timeout, scratch=scratch))
 
 
 def _v5_settings(config):
@@ -204,6 +212,14 @@ def prepare_context(ctx):
     require(ctx.get("config_source") == "explicit",
             "v5 context requires an explicit operator --config; "
             "auto-discovered configuration is never trusted")
+    # The config-derived policy is authoritative inside prepare_context; a
+    # caller-supplied ctx policy may only narrow it, never upgrade it.
+    require(execution_policy.authorize(execution_policy.policy_for(ctx.get("config") or {}), "investigate"),
+            "execution policy does not authorize graph investigation")
+    ctx_policy = ctx.get("execution_policy")
+    if isinstance(ctx_policy, dict):
+        require(execution_policy.authorize(ctx_policy, "investigate"),
+                "execution policy does not authorize graph investigation")
     repo = Path(ctx["repo"]).resolve()
     run_dir = Path(ctx["run_dir"]).resolve()
     require(not run_dir.is_relative_to(repo),
@@ -271,10 +287,10 @@ def discover(name, config):
     return {"name": name, "available": True, "path": path, "version": None, "note": "", "argv_prefix": prefix}
 
 
-def probe_version(info, argv_tail):
+def probe_version(info, argv_tail, scratch=None):
     if not info["available"]:
         return info
-    result = run_process([*info.get("argv_prefix", [info["path"]]), *argv_tail], HERE, 15)
+    result = run_process([*info.get("argv_prefix", [info["path"]]), *argv_tail], HERE, 15, scratch=scratch)
     text = (result["stdout"] or result["stderr"]).decode(errors="replace").strip().splitlines()
     info["version"] = text[0].strip()[:120] if text else None
     if result["exit_code"] not in (0, None):
@@ -282,17 +298,17 @@ def probe_version(info, argv_tail):
     return info
 
 
-def preflight(config):
+def preflight(config, scratch=None):
     tools = {}
     for name, (_check, tail) in TOOL_SPECS.items():
-        info = probe_version(discover(name, config), tail)
+        info = probe_version(discover(name, config), tail, scratch)
         minimum = SUPPORTED_VERSIONS.get(name)
         info["supported"] = f"{minimum[0]}.{minimum[1]}" if minimum else None
         info["compatible"] = version_compatible(name, info["version"]) if info["available"] else None
         tools[name] = info
     deepsec_paths = [discover("deepsec", config)]
     tools["deepsec"] = deepsec_paths[0]
-    tools["git"] = probe_version(discover("git", config), ["--version"])
+    tools["git"] = probe_version(discover("git", config), ["--version"], scratch)
     return {"python": sys.version.split()[0], "platform": sys.platform, "tools": tools,
             "notes": ["OpenQodex documents macOS/Linux support; Windows behavior relies on recorded exit codes and artifacts.",
                       "Tool executables can be pinned through the operator config `executables` map."]}
@@ -300,7 +316,10 @@ def preflight(config):
 
 def verifier_call(command, args, extra):
     argv = [sys.executable, str(VERIFIER), command, "--repo", str(args.repo), *extra]
-    result = subprocess.run(argv, capture_output=True, text=True)
+    result = subprocess.run(argv, capture_output=True, text=True,
+                            env=execution_policy.child_env(
+                                os.environ, execution_policy.default_scratch(),
+                                passthrough=("FAKE_GIT_",)))
     return result
 
 
@@ -404,7 +423,7 @@ def do_run(args):
             raise ValueError("strict execution requires the run directory outside the repository")
         probe = subprocess.run(["git", "-C", str(repo_candidate), "check-ignore", "-q",
                                 run_dir.relative_to(repo_candidate).as_posix() + "/"],
-                               capture_output=True)
+                               capture_output=True, env=_child_env())
         if probe.returncode != 0:
             raise ValueError("run directory inside the repository must be gitignored "
                              "(add it to .gitignore) or moved outside the repository")
@@ -429,6 +448,17 @@ def do_run(args):
         config_source = "candidate-proposed"
     config, digest = store.gate.read_document(config_path) if config_path else ({}, None)
     require(not pin or digest == pin, "explicit --config digest does not match the --config-sha256 pin")
+    v5_settings = _v5_settings(config)
+    policy = execution_policy.policy_for(config) if v5_settings else {}
+    scratch_dir = None
+    if v5_settings:
+        require(config_source == "explicit",
+                "v5 execution requires an explicit operator --config; "
+                "auto-discovered configuration is never trusted")
+        require(execution_policy.authorize(policy, "test"),
+                "execution policy does not authorize test-level execution")
+        scratch_dir = run_dir / "v5-scratch"
+        scratch_dir.mkdir(parents=True, exist_ok=True)
     plan, code = do_plan(args, run_dir)
     if plan is None:
         return code
@@ -449,12 +479,13 @@ def do_run(args):
     context_info = prepare_context({"repo": repo, "source": source, "run_dir": run_dir,
                                     "config": config, "plan": plan, "config_source": config_source,
                                     "config_path": config_path, "config_digest": digest,
-                                    "config_pinned": bool(pin)})
+                                    "config_pinned": bool(pin), "execution_policy": policy,
+                                    "scratch_dir": scratch_dir})
     sched_mode = plan["mode"]
     if context_info and context_info.get("mode") in ("FAST", "STANDARD", "DEEP", "ARCHITECTURE"):
         order = ("FAST", "STANDARD", "DEEP", "ARCHITECTURE")
         sched_mode = max((plan["mode"], context_info["mode"]), key=order.index)
-    found = preflight(config)
+    found = preflight(config, scratch_dir)
     versions = {name: tool["version"] for name, tool in found["tools"].items()}
     commands_config = config.get("commands") or {}
     check_ids = list(plan["required_checks"])
@@ -472,7 +503,9 @@ def do_run(args):
            "implementation_sha256": implementation_fingerprint(),
            "ruleset_sha256s": ruleset_sha256s(config, repo, source),
            "canonical": True, "verify_after": True,
-           "packet_sha256": (context_info or {}).get("sha256")}
+           "packet_sha256": (context_info or {}).get("sha256"),
+           "execution_policy": (policy if v5_settings else None),
+           "scratch_dir": scratch_dir}
     state = load_json(run_dir / "state.json")
     manifest = state.get("execution_manifest") or {}
     previous = {key: step for key, step in state["steps"].items()

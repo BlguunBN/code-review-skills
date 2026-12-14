@@ -12,6 +12,12 @@ from pathlib import Path, PurePosixPath
 import re
 import subprocess
 import sys
+import tempfile
+
+_HERE = Path(__file__).resolve().parent
+if str(_HERE) not in sys.path:
+    sys.path.insert(0, str(_HERE))
+import execution_policy
 
 
 RISKS = ("low", "standard", "high")
@@ -63,7 +69,13 @@ def fingerprint(value):
 
 
 def git(root, *args):
-    result = subprocess.run(["git", "--no-replace-objects", "-C", str(root), *args], capture_output=True, check=False)
+    # Scrubbed execution-policy environment: ambient Git overrides and
+    # signing keys never reach Git. FAKE_GIT_* passes only so the test
+    # doubles keep working; everything else follows AUTHORITY rules.
+    env = execution_policy.child_env(
+        os.environ, execution_policy.default_scratch(), passthrough=("FAKE_GIT_",))
+    result = subprocess.run(["git", "--no-replace-objects", "-C", str(root), *args],
+                            capture_output=True, check=False, env=env)
     require(result.returncode == 0, f"Git {args[0]} failed: {result.stderr.decode(errors='replace').strip()}")
     return result.stdout
 

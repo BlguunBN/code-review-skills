@@ -40,6 +40,7 @@ from review_findings import (  # noqa: E402,F401  re-exported for attest-report.
     parse_openqodex, parse_osv, parse_semgrep, parse_zizmor, relpath, sha256_file, union_occurrences, write_json,
 )
 
+import execution_policy
 import store
 import reporting
 import runners
@@ -133,7 +134,12 @@ def dispatch(args):
             argv += ["--require-attestation-hmac"]
         if getattr(args, "attestation_key_env", None):
             argv += ["--attestation-key-env", args.attestation_key_env]
-        result = subprocess.run(argv, capture_output=True, text=True)
+        env = execution_policy.child_env(
+            os.environ, execution_policy.default_scratch(), passthrough=("FAKE_GIT_",))
+        key_name = getattr(args, "attestation_key_env", None) or "GATE_ATTESTATION_KEY"
+        if key_name and key_name in os.environ:
+            env[key_name] = os.environ[key_name]
+        result = subprocess.run(argv, capture_output=True, text=True, env=env)
         print(result.stderr, end="", file=sys.stderr)
         if result.returncode == 0:
             store.VERIFIED_THIS_RUN = True
@@ -171,7 +177,12 @@ def dispatch(args):
             argv += ["--require-attestation-hmac"]
         if getattr(args, "attestation_key_env", None):
             argv += ["--attestation-key-env", args.attestation_key_env]
-        result = subprocess.run(argv, capture_output=True, text=True)
+        env = execution_policy.child_env(
+            os.environ, execution_policy.default_scratch(), passthrough=("FAKE_GIT_",))
+        key_name = getattr(args, "attestation_key_env", None) or "GATE_ATTESTATION_KEY"
+        if key_name and key_name in os.environ:
+            env[key_name] = os.environ[key_name]
+        result = subprocess.run(argv, capture_output=True, text=True, env=env)
         if store.QUIET:
             verdict = None
             try:

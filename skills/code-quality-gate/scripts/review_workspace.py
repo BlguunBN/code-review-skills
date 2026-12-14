@@ -13,6 +13,18 @@ from pathlib import Path
 import shutil
 import stat
 import subprocess
+import sys
+import tempfile
+
+_HERE = Path(__file__).resolve().parent
+if str(_HERE) not in sys.path:
+    sys.path.insert(0, str(_HERE))
+import execution_policy
+
+
+def _git_env():
+    """Scrubbed Git environment: ambient overrides and signing keys never inherit."""
+    return execution_policy.child_env(os.environ, execution_policy.default_scratch())
 
 
 def require(condition, message):
@@ -22,7 +34,7 @@ def require(condition, message):
 
 def git_bytes(root, *args, input_bytes=None):
     result = subprocess.run(["git", "--no-replace-objects", "-C", str(root), *args],
-                            input=input_bytes, capture_output=True, check=False)
+                            input=input_bytes, capture_output=True, check=False, env=_git_env())
     require(result.returncode == 0,
             f"Git {args[0]} failed in workspace: {result.stderr.decode(errors='replace').strip()}")
     return result.stdout
@@ -30,7 +42,7 @@ def git_bytes(root, *args, input_bytes=None):
 
 def git_rc(root, *args):
     result = subprocess.run(["git", "--no-replace-objects", "-C", str(root), *args],
-                            capture_output=True, check=False)
+                            capture_output=True, check=False, env=_git_env())
     return result.returncode
 
 
@@ -232,7 +244,7 @@ def _build(repo, plan, workspace):
     state = plan["snapshot"]
     scope = state["scope"]
     subprocess.run(["git", "clone", "--quiet", "--no-checkout", "--no-hardlinks", str(repo), str(workspace)],
-                   check=True, capture_output=True)
+                   check=True, capture_output=True, env=_git_env())
     if scope == "committed":
         git_bytes(workspace, "checkout", "--quiet", "--detach", state["head"])
         return
@@ -247,7 +259,7 @@ def _build(repo, plan, workspace):
         blob = git_bytes(repo, "cat-file", "blob", sha)
         result = subprocess.run(["git", "--no-replace-objects", "-C", str(workspace),
                                  "hash-object", "-w", "--stdin"],
-                                input=blob, capture_output=True, check=False)
+                                input=blob, capture_output=True, check=False, env=_git_env())
         require(result.returncode == 0,
                 f"Git hash-object failed for staged blob {relative}: "
                 f"{result.stderr.decode(errors='replace').strip()}")
