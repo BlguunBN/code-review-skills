@@ -111,7 +111,7 @@ def policy_for(config) -> dict:
         explicit = config.get("execution_policy")
         return dict(explicit) if isinstance(explicit, dict) else {}
     v5 = config.get("v5")
-    if isinstance(v5, dict) and v5.get("enabled") is True and v5.get("execution") == "trusted-local":
+    if isinstance(v5, dict) and v5.get("enabled") is True and v5.get("execution") in ("trusted-local", "restricted"):
         return {"level": "test"}
     return {}
 

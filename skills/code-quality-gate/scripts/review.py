@@ -41,6 +41,7 @@ from review_findings import (  # noqa: E402,F401  re-exported for attest-report.
 )
 
 import execution_policy
+import worker
 import store
 import reporting
 import runners
@@ -73,7 +74,11 @@ def dispatch(args):
     command = args.command
     if command == "preflight":
         config, _ = _config_for(args)
-        found = preflight(config)
+        v5 = config.get("v5") if isinstance(config, dict) else None
+        if isinstance(v5, dict) and v5.get("execution") == "restricted":
+            found = runners.pinned_preflight(config, worker.policy_from_config(config))
+        else:
+            found = preflight(config)
         if store.QUIET:
             summary = {name: {"available": info.get("available"), "version": info.get("version"),
                               "compatible": info.get("compatible"), "supported": info.get("supported")}

@@ -77,7 +77,7 @@ class AuthorizeTests(unittest.TestCase):
     def test_policy_for_derivation(self):
         self.assertEqual(policy_for({"v5": {"enabled": True, "execution": "trusted-local"}}),
                          {"level": "test"})
-        self.assertEqual(policy_for({"v5": {"enabled": True, "execution": "restricted"}}), {})
+        self.assertEqual(policy_for({"v5": {"enabled": True, "execution": "restricted"}}), {"level": "test"})
         self.assertEqual(policy_for({"execution_policy": {"level": "read"}}), {"level": "read"})
         self.assertEqual(policy_for({}), {})
         self.assertEqual(policy_for(None), {})

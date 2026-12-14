@@ -58,8 +58,57 @@ def validate_generation(expected, actual):
     return None
 
 
-def bounded_invoke(argv, cwd, timeout, scratch=None):
-    """Run a graph command with concurrent pipe drains and a combined 1 MiB cap."""
+def bounded_invoke(argv, cwd, timeout, scratch=None, worker=None):
+    """Run a graph command with concurrent pipe drains and a combined 1 MiB cap.
+
+    When a worker policy is supplied the command runs inside the isolated
+    worker lane instead of on the host; an unavailable worker is reported,
+    never fallen back to a host process.
+    """
+    if worker is not None:
+        import worker as worker_module
+
+        def unavailable(message):
+            return {"exit_code": None, "stdout": b"", "stderr": message.encode("utf-8"),
+                    "seconds": 0.0, "error": message}
+
+        if not scratch:
+            return unavailable("worker scratch unavailable")
+        bundle = worker.get("bundle") if isinstance(worker, dict) else None
+        if not bundle:
+            return unavailable("worker bundle unavailable")
+        try:
+            budget = int(timeout)
+        except (TypeError, ValueError):
+            return unavailable("worker timeout unavailable")
+        tools = [str(argv[0])] if argv and Path(str(argv[0])).is_absolute() else []
+        cwd_text = str(cwd)
+        command = []
+        for part in argv:
+            text = str(part)
+            if cwd_text and text == cwd_text:
+                text = "/candidate"
+            elif cwd_text and text.startswith(cwd_text + "/"):
+                text = "/candidate/" + text[len(cwd_text) + 1:]
+            elif cwd_text and text.startswith(cwd_text + "\\"):
+                text = "/candidate/" + text[len(cwd_text) + 1:].replace("\\", "/")
+            command.append(text)
+        job = {"id": "graph", "kind": "execute", "bundle": str(bundle),
+               "tools": tools, "scratch": str(scratch),
+               "command": command, "timeout": max(1, budget)}
+        # The inner command runs with the worker entrypoint as its working
+        # directory context; the bundle is mounted read-only at /candidate.
+        # cwd is deliberately not used as a mount fallback: an absent
+        # scratch or bundle fails closed instead of mounting host trees.
+        try:
+            result = worker_module.execute(job, worker)
+        except KeyboardInterrupt:
+            raise
+        except Exception as error:  # noqa: BLE001 - fail closed as unavailable
+            return unavailable(f"worker invocation failed: {error}")
+        return {"exit_code": result["exit_code"], "stdout": result["stdout"],
+                "stderr": result["stderr"], "seconds": result["seconds"],
+                "error": result["error"]}
     from runners import _child_env, _kill_group
 
     started = time.monotonic()
@@ -525,7 +574,11 @@ def collect(ctx, invoke=None):
     from runners import executable_prefix
     from scanners import discard_copy, graph_copy
 
-    invoke = invoke or bounded_invoke
+    if invoke is None:
+        _worker = ctx.get("worker")
+        _scratch = ctx.get("scratch_dir")
+        invoke = lambda argv, cwd, timeout: bounded_invoke(
+            argv, cwd, timeout, scratch=_scratch, worker=_worker)
     config = ctx.get("config") or {}
     prefix = executable_prefix("openqodex", config)
     if not prefix:

@@ -28,6 +28,7 @@ from review_findings import (
     parse_openqodex, parse_osv, parse_semgrep, parse_zizmor, relpath, sha256_file, union_occurrences, write_json,
 )
 import execution_policy
+import worker
 import store
 from store import (
     CHECK_TO_TOOL, SUPPORTED_VERSIONS, TOOL_SPECS, assemble, coverage_entries_from_records,
@@ -63,6 +64,7 @@ def runtime_names():
         "review_context.py",
         "run_guard.py",
         "execution_policy.py",
+        "worker.py",
         "verify-report.py",
         "store.py",
         "runners.py",
@@ -157,7 +159,9 @@ def collect_graph_context(ctx):
     """Run the qualified local graph adapter with its bounded process runner."""
     from oq_graph import bounded_invoke, collect
     scratch = ctx.get("scratch_dir") if isinstance(ctx, dict) else None
-    return collect(ctx, lambda argv, cwd, timeout: bounded_invoke(argv, cwd, timeout, scratch=scratch))
+    worker_policy = ctx.get("worker") if isinstance(ctx, dict) else None
+    return collect(ctx, lambda argv, cwd, timeout: bounded_invoke(
+        argv, cwd, timeout, scratch=scratch, worker=worker_policy))
 
 
 def _v5_settings(config):
@@ -170,16 +174,25 @@ def _v5_settings(config):
     if not settings.get("enabled"):
         return None
     execution = settings.get("execution", "trusted-local")
-    if execution != "trusted-local":
-        raise ValueError("v5 execution lane is not available in this build; "
-                         "only trusted-local handoff is supported")
+    if execution not in ("trusted-local", "restricted"):
+        raise ValueError("v5 execution lane must be trusted-local or restricted")
     graph_mode = settings.get("graph", "optional")
     if graph_mode not in ("optional", "required", "disabled"):
         raise ValueError("v5 graph mode must be optional, required, or disabled")
     source_paths = settings.get("source_paths") or []
     if not isinstance(source_paths, list) or not all(isinstance(p, str) for p in source_paths):
         raise ValueError("v5 source_paths must be a list of strings")
-    return {"graph": graph_mode, "source_paths": source_paths}
+    result = {"graph": graph_mode, "source_paths": source_paths, "execution": execution}
+    if execution == "restricted":
+        bundle = settings.get("bundle")
+        bundle_sha256 = settings.get("bundle_sha256")
+        if not (isinstance(bundle, str) and Path(bundle).is_absolute()
+                and isinstance(bundle_sha256, str)
+                and re.fullmatch(r"[0-9a-f]{64}", bundle_sha256 or "")):
+            raise ValueError("restricted lane requires an absolute bundle path "
+                             "and a bundle_sha256 pin")
+        result.update({"bundle": bundle, "bundle_sha256": bundle_sha256})
+    return result
 
 
 def _atomic_write(path, data):
@@ -312,6 +325,36 @@ def preflight(config, scratch=None):
     return {"python": sys.version.split()[0], "platform": sys.platform, "tools": tools,
             "notes": ["OpenQodex documents macOS/Linux support; Windows behavior relies on recorded exit codes and artifacts.",
                       "Tool executables can be pinned through the operator config `executables` map."]}
+
+
+def pinned_preflight(config, worker_policy):
+    """Preflight shape for the restricted lane: versions pinned by policy.
+
+    No host binary is probed; availability and compatibility come from the
+    operator worker policy ``versions`` map, so a standalone ``preflight``
+    against a restricted config never executes host-resolved tools.
+    """
+    pinned_versions = worker_policy.get("versions") if isinstance(worker_policy, dict) else None
+    pinned_versions = pinned_versions if isinstance(pinned_versions, dict) else {}
+    tools = {}
+    for name in TOOL_SPECS:
+        ver = pinned_versions.get(name)
+        minimum = SUPPORTED_VERSIONS.get(name)
+        tools[name] = {"name": name, "available": ver is not None, "path": None,
+                       "version": ver,
+                       "note": "pinned by worker policy (restricted lane; no host probe)",
+                       "argv_prefix": executable_prefix(name, config),
+                       "supported": f"{minimum[0]}.{minimum[1]}" if minimum else None,
+                       "compatible": version_compatible(name, ver) if ver else None}
+    for name in ("deepsec", "git"):
+        ver = pinned_versions.get(name)
+        tools[name] = {"name": name, "available": ver is not None, "path": None,
+                       "version": ver,
+                       "note": "pinned by worker policy (restricted lane; no host probe)",
+                       "argv_prefix": executable_prefix(name, config)}
+    return {"python": sys.version.split()[0], "platform": sys.platform, "tools": tools,
+            "notes": ["restricted lane: tool versions pinned by worker policy; "
+                      "no host probes executed."]}
 
 
 def verifier_call(command, args, extra):
@@ -450,6 +493,7 @@ def do_run(args):
     require(not pin or digest == pin, "explicit --config digest does not match the --config-sha256 pin")
     v5_settings = _v5_settings(config)
     policy = execution_policy.policy_for(config) if v5_settings else {}
+    worker_policy = None
     scratch_dir = None
     if v5_settings:
         require(config_source == "explicit",
@@ -459,11 +503,30 @@ def do_run(args):
                 "execution policy does not authorize test-level execution")
         scratch_dir = run_dir / "v5-scratch"
         scratch_dir.mkdir(parents=True, exist_ok=True)
-    plan, code = do_plan(args, run_dir)
+        if v5_settings.get("execution") == "restricted":
+            worker_policy = worker.policy_from_config(config)
+            require(worker_policy is not None,
+                    "restricted lane requires a worker policy with runtime and image")
+            try:
+                worker.validate_policy(worker_policy)
+            except ValueError as error:
+                raise ValueError(f"restricted lane worker policy invalid: {error}") from error
+            _workspace.verify_bundle(v5_settings["bundle"], v5_settings["bundle_sha256"])
+    plan_args = args
+    if v5_settings and v5_settings.get("execution") == "restricted":
+        import copy as _copy
+        plan_args = _copy.copy(args)
+        plan_args.repo = v5_settings["bundle"]
+    plan, code = do_plan(plan_args, run_dir)
     if plan is None:
         return code
     repo = Path(args.repo).resolve()
-    source = _workspace.materialize(repo, plan, run_dir)
+    if v5_settings and v5_settings.get("execution") == "restricted":
+        repo = Path(v5_settings["bundle"]).resolve()
+        source = _workspace.materialize_bundle(v5_settings["bundle"], run_dir,
+                                                 v5_settings["bundle_sha256"])
+    else:
+        source = _workspace.materialize(repo, plan, run_dir)
     budgets = config.get("budgets") or {}
     operator_config = config
     trusted_inputs = strict_inputs(config, repo, run_dir, source, root) if strict else {}
@@ -480,12 +543,15 @@ def do_run(args):
                                     "config": config, "plan": plan, "config_source": config_source,
                                     "config_path": config_path, "config_digest": digest,
                                     "config_pinned": bool(pin), "execution_policy": policy,
-                                    "scratch_dir": scratch_dir})
+                                    "scratch_dir": scratch_dir, "worker": worker_policy})
     sched_mode = plan["mode"]
     if context_info and context_info.get("mode") in ("FAST", "STANDARD", "DEEP", "ARCHITECTURE"):
         order = ("FAST", "STANDARD", "DEEP", "ARCHITECTURE")
         sched_mode = max((plan["mode"], context_info["mode"]), key=order.index)
-    found = preflight(config, scratch_dir)
+    if v5_settings and v5_settings.get("execution") == "restricted":
+        found = pinned_preflight(config, worker_policy)
+    else:
+        found = preflight(config, scratch_dir)
     versions = {name: tool["version"] for name, tool in found["tools"].items()}
     commands_config = config.get("commands") or {}
     check_ids = list(plan["required_checks"])
@@ -505,7 +571,7 @@ def do_run(args):
            "canonical": True, "verify_after": True,
            "packet_sha256": (context_info or {}).get("sha256"),
            "execution_policy": (policy if v5_settings else None),
-           "scratch_dir": scratch_dir}
+           "scratch_dir": scratch_dir, "worker": worker_policy}
     state = load_json(run_dir / "state.json")
     manifest = state.get("execution_manifest") or {}
     previous = {key: step for key, step in state["steps"].items()

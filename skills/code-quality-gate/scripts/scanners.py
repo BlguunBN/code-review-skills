@@ -10,6 +10,7 @@ import re
 import shutil
 import subprocess
 import sys
+import stat
 import time
 import uuid
 from pathlib import Path, PurePosixPath
@@ -23,6 +24,7 @@ from review_findings import (
     parse_openqodex, parse_osv, parse_semgrep, parse_zizmor, relpath, sha256_file, union_occurrences, write_json,
 )
 import execution_policy
+import worker
 import review_workspace as _workspace
 from runners import executable_prefix, run_process
 from store import CHECK_TO_TOOL, TOOL_SPECS, require, say
@@ -105,6 +107,51 @@ def expected_inputs_sha256(step, ctx):
         json.dumps(bound, sort_keys=True, separators=(",", ":"), default=str).encode()).hexdigest()
 
 
+def _worker_job(job_id, argv, source, ctx, worker_policy, timeout):
+    scratch_root = Path(ctx["run_dir"]) / "v5-scratch" / job_id
+    scratch_root.mkdir(parents=True, exist_ok=True)
+    tools = [str(argv[0])] if argv and Path(str(argv[0])).is_absolute() else []
+    inside = tuple(str(p) for p in (source, ctx["run_dir"], ctx["raw_dir"]) if p)
+    for part in argv:
+        text = str(part)
+        if Path(text).is_file() and text not in tools and not text.startswith(inside):
+            tools.append(text)
+    rewritten = []
+    for part in argv:
+        text = str(part)
+        for host, guest in ((str(ctx["raw_dir"]), "/job/raw"), (str(source), "/candidate"),
+                            (str(ctx["run_dir"]), "/job")):
+            if host and host != "/":
+                text = text.replace(host, guest)
+        rewritten.append(text)
+    try:
+        budget = int(timeout)
+    except (TypeError, ValueError):
+        budget = worker.MAX_TIMEOUT
+    return {"id": job_id, "kind": "execute",
+            "bundle": worker_policy.get("bundle") or str(source),
+            "tools": tools, "scratch": str(scratch_root),
+            "command": rewritten,
+            "timeout": max(1, min(budget, worker.MAX_TIMEOUT))}
+
+
+def _copyback_tree(source_dir, dest_dir):
+    """Copy worker scratch output back, refusing links and special files.
+
+    Worker output is untrusted: a planted symlink could make the supervisor
+    read host files (or hang forever on a FIFO). Every entry is lstat-checked
+    before anything is copied.
+    """
+    source_dir = Path(source_dir)
+    if source_dir.is_symlink() or source_dir.is_junction():
+        raise ValueError("worker scratch root is a link")
+    for entry in source_dir.rglob("*"):
+        mode = entry.lstat().st_mode
+        if entry.is_symlink() or entry.is_junction() or not (stat.S_ISREG(mode) or stat.S_ISDIR(mode)):
+            raise ValueError(f"worker scratch contains an unsafe entry: {entry.name}")
+    shutil.copytree(source_dir, dest_dir, dirs_exist_ok=True)
+
+
 def execute_scanner(check_id, tool_name, argv, parser, ctx):
     policy, applies = execution_policy.context_policy(ctx)
     if applies and not execution_policy.authorize(policy, "test"):
@@ -119,9 +166,39 @@ def execute_scanner(check_id, tool_name, argv, parser, ctx):
     out_json.unlink(missing_ok=True)
     argv = [str(a).replace("{raw}", str(out_json)).replace("{repo}", str(source)).replace("{source}", str(source))
             for a in argv]
-    result = run_process(argv, source, ctx["timeout"], scratch=ctx.get("scratch_dir"))
+    worker_policy = ctx.get("worker")
+    worker_scratch = None
+    if worker_policy is not None:
+        try:
+            job = _worker_job(f"scan-{check_id}", argv, source, ctx, worker_policy, ctx["timeout"])
+            worker_scratch = Path(job["scratch"])
+            result = worker.execute(job, worker_policy)
+        except (ValueError, OSError) as error:
+            result = {"exit_code": None, "stdout": b"", "stderr": b"", "seconds": 0.0,
+                      "error": str(error)}
+        if not result["error"] and worker_scratch is not None and (worker_scratch / "raw").is_dir():
+            try:
+                _copyback_tree(worker_scratch / "raw", ctx["raw_dir"])
+            except (ValueError, OSError) as error:
+                result = dict(result, error=str(error))
+        if result["error"]:
+            step = Step(check_id, tool_name, ctx["versions"].get(tool_name))
+            bind_step(step, list(argv) if argv else tool_name, ctx)
+            step.data["execution_lane"] = "restricted-worker"
+            step.data["worker_image"] = worker_policy.get("image")
+            step.data["exit_code"] = result["exit_code"]
+            step.data["seconds"] = result["seconds"]
+            step.data["status_note"] = f"worker execution unavailable: {result['error']}"
+            log = ctx["raw_dir"] / f"{check_id}.log"
+            log.write_bytes(result["stdout"] + b"\n--- stderr ---\n" + result["stderr"])
+            return store_step(step, ctx["run_dir"], [log])
+    else:
+        result = run_process(argv, source, ctx["timeout"], scratch=ctx.get("scratch_dir"))
     step = Step(check_id, tool_name, ctx["versions"].get(tool_name))
     bind_step(step, list(argv) if argv else tool_name, ctx)
+    if worker_policy is not None:
+        step.data["execution_lane"] = "restricted-worker"
+        step.data["worker_image"] = worker_policy.get("image")
     step.data["exit_code"] = result["exit_code"]
     step.data["seconds"] = result["seconds"]
     log = ctx["raw_dir"] / f"{check_id}.log"
@@ -190,7 +267,16 @@ def execute_scanner(check_id, tool_name, argv, parser, ctx):
         if hook:
             hook_argv = [str(a).replace("{source}", str(source)).replace("{repo}", str(source))
                          .replace("{raw}", str(out_json)) for a in hook]
-            hook_result = run_process(hook_argv, source, ctx["timeout"], scratch=ctx.get("scratch_dir"))
+            if worker_policy is not None:
+                try:
+                    hook_job = _worker_job(f"hook-{check_id}", hook_argv, source, ctx,
+                                           worker_policy, ctx["timeout"])
+                    hook_result = worker.execute(hook_job, worker_policy)
+                except (ValueError, OSError) as error:
+                    hook_result = {"exit_code": None, "stdout": b"",
+                                   "stderr": str(error).encode(), "seconds": 0.0, "error": str(error)}
+            else:
+                hook_result = run_process(hook_argv, source, ctx["timeout"], scratch=ctx.get("scratch_dir"))
             if hook_result["error"] or hook_result["exit_code"] != 0:
                 step.data["outcome"] = "error"
                 step.data["findings"] = []

@@ -21,6 +21,7 @@ from review_findings import (
     parse_openqodex, parse_osv, parse_semgrep, parse_zizmor, relpath, sha256_file, union_occurrences, write_json,
 )
 import execution_policy
+import worker
 import review_workspace as _workspace
 from runners import executable_prefix, run_process
 from scanners import Step, bind_step, discard_copy, disposable_copy, store_step
@@ -75,12 +76,34 @@ def _run_ai_review_inner(kind, ctx):
     bind_step(step, argv, ctx)
     if ctx.get("packet_sha256"):
         step.data["context_delivery"] = "unsupported"
+    if ctx.get("worker") is not None:
+        step.data["execution_lane"] = "restricted-worker"
+        step.data["worker_image"] = ctx["worker"].get("image")
     step.data["scope_base"] = plan_snapshot["base"]
     step.data["scope_head"] = plan_snapshot["head"]
-    result = run_process(argv, source, ctx["ai_timeout"], scratch=ctx.get("scratch_dir"))
+    worker_scratch = None
+    if ctx.get("worker") is not None:
+        from scanners import _worker_job
+        try:
+            job = _worker_job(f"review-{kind}", argv, source, ctx, ctx["worker"], ctx["ai_timeout"])
+            worker_scratch = Path(job["scratch"])
+            result = worker.execute(job, ctx["worker"])
+        except (ValueError, OSError) as error:
+            return _job_error_step(kind, ctx, f"worker execution unavailable: {error}")
+    else:
+        result = run_process(argv, source, ctx["ai_timeout"], scratch=ctx.get("scratch_dir"))
     step.data["exit_code"] = result["exit_code"]
     step.data["seconds"] = result["seconds"]
     log.write_bytes(result["stdout"] + b"\n--- stderr ---\n" + result["stderr"])
+    if ctx.get("worker") is not None and result["error"]:
+        step.data["status_note"] = f"worker execution unavailable: {result['error']}"
+        return store_step(step, ctx["run_dir"], [log] + ([raw] if raw.is_file() else []))
+    if worker_scratch is not None and (worker_scratch / "raw").is_dir():
+        from scanners import _copyback_tree
+        try:
+            _copyback_tree(worker_scratch / "raw", ctx["raw_dir"])
+        except (ValueError, OSError) as error:
+            return _job_error_step(kind, ctx, f"worker execution unavailable: {error}")
     data = None
     if raw.is_file():
         try:

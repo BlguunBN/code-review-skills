@@ -32,8 +32,22 @@ def require(condition, message):
         raise ValueError(message)
 
 
+def _git_argv(root, args):
+    """Git argv with candidate-config execution points neutralized.
+
+    Repository config travels with the checkout (including operator
+    bundles), so fsmonitor/hooks/pager settings must never execute on the
+    supervisor host while inspecting a candidate tree.
+    """
+    hooks = execution_policy.default_scratch() / "empty-hooks"
+    hooks.mkdir(parents=True, exist_ok=True)
+    return ["git", "--no-replace-objects",
+            "-c", "core.fsmonitor=", "-c", f"core.hooksPath={hooks}",
+            "-c", "core.pager=cat", "-C", str(root), *args]
+
+
 def git_bytes(root, *args, input_bytes=None):
-    result = subprocess.run(["git", "--no-replace-objects", "-C", str(root), *args],
+    result = subprocess.run(_git_argv(root, args),
                             input=input_bytes, capture_output=True, check=False, env=_git_env())
     require(result.returncode == 0,
             f"Git {args[0]} failed in workspace: {result.stderr.decode(errors='replace').strip()}")
@@ -41,7 +55,7 @@ def git_bytes(root, *args, input_bytes=None):
 
 
 def git_rc(root, *args):
-    result = subprocess.run(["git", "--no-replace-objects", "-C", str(root), *args],
+    result = subprocess.run(_git_argv(root, args),
                             capture_output=True, check=False, env=_git_env())
     return result.returncode
 
@@ -335,5 +349,65 @@ def materialize(repo, plan, run_dir):
     except (ValueError, OSError):
         shutil.rmtree(workspace, ignore_errors=True)
         raise
+    marker_path.write_text(json.dumps(marker, indent=2) + "\n", encoding="utf-8", newline="\n")
+    return workspace
+
+
+def verify_bundle(bundle, expected_sha256):
+    """Verify an operator bundle against its pin before any use.
+
+    The bundle must be a real directory holding a self-contained git
+    checkout (``.git`` present, so plan/workspace verification can replay
+    against it) whose tree digest matches the operator pin.
+    """
+    from store import tree_sha256
+
+    bundle = Path(bundle).resolve()
+    require(bundle.is_dir() and not _reparse_or_link(bundle, bundle.lstat()),
+            "restricted bundle must be a real directory")
+    git_marker = bundle / ".git"
+    require(git_marker.exists() and not git_marker.is_symlink(),
+            "restricted bundle must be a self-contained git checkout")
+    if git_marker.is_file():
+        first_line = git_marker.read_text(encoding="utf-8", errors="replace").splitlines()[:1]
+        require(bool(first_line) and first_line[0].startswith("gitdir:"),
+                "restricted bundle .git file must name an in-bundle gitdir")
+        target = Path(first_line[0].split(":", 1)[1].strip())
+        if not target.is_absolute():
+            target = (bundle / target).resolve()
+        require(target.resolve().is_relative_to(bundle),
+                "restricted bundle gitdir must resolve inside the bundle")
+    require(tree_sha256(bundle) == str(expected_sha256).lower(),
+            "restricted bundle digest does not match the operator pin")
+    return bundle
+
+
+def materialize_bundle(bundle, run_dir, expected_sha256):
+    """Copy an operator-exported immutable bundle as the run workspace.
+
+    The restricted lane never clones the candidate repo: the operator
+    exports a self-contained bundle and pins its tree digest
+    (``store.tree_sha256`` over the bundle). A digest mismatch refuses
+    before any plan or tool input uses the copy.
+    """
+    from store import tree_sha256
+
+    bundle = verify_bundle(bundle, expected_sha256)
+    run_dir = Path(run_dir).resolve()
+    run_dir.mkdir(parents=True, exist_ok=True)
+    workspace = run_dir / "workspace"
+    marker_path = run_dir / "workspace.json"
+    if workspace.exists() or workspace.is_symlink():
+        resolved = workspace.resolve()
+        require(resolved.parent == run_dir, "refusing to replace a workspace outside the run directory")
+        if workspace.is_dir() and not workspace.is_symlink():
+            shutil.rmtree(workspace)
+        else:
+            workspace.unlink()
+    shutil.copytree(bundle, workspace, symlinks=False)
+    if tree_sha256(workspace) != str(expected_sha256).lower():
+        shutil.rmtree(workspace, ignore_errors=True)
+        raise ValueError("restricted bundle copy digest mismatch")
+    marker = {"bundle_sha256": str(expected_sha256).lower()}
     marker_path.write_text(json.dumps(marker, indent=2) + "\n", encoding="utf-8", newline="\n")
     return workspace
