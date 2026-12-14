@@ -56,6 +56,7 @@ def runtime_names():
         "review.py",
         "review_findings.py",
         "review_workspace.py",
+        "oq_graph.py",
         "verify-report.py",
         "store.py",
         "runners.py",
@@ -140,6 +141,12 @@ def run_process(argv, cwd, timeout, env=None):
             stdout, stderr = error.stdout or b"", b"timeout"
         return {"exit_code": None, "stdout": stdout or b"", "stderr": stderr or b"timeout",
                 "seconds": round(time.monotonic() - started, 3), "error": "timeout"}
+
+def collect_graph_context(ctx):
+    """Run the qualified local graph adapter with its bounded process runner."""
+    from oq_graph import bounded_invoke, collect
+    return collect(ctx, bounded_invoke)
+
 
 def executable_prefix(name, config):
     override = (config.get("executables") or {}).get(name)

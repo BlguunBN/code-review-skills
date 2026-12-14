@@ -1,0 +1,106 @@
+{
+  "schema_version": 1,
+  "tool": "OpenQodex",
+  "versions": {
+    "0.29.0": {
+      "enabled": false,
+      "qualification": "disabled",
+      "reason": "On the synthetic Windows repository, OpenQodex reported EPERM: operation not permitted, fchmod, used an in-memory graph, and returned null graph generations. Outputs cannot be bound to a stable source generation.",
+      "environment": "Windows local CLI, temporary synthetic TypeScript Git repository; absolute temporary paths removed",
+      "generation_fields": ["graph.generation", "items[0].generation"],
+      "observed_generation": null,
+      "capabilities": {
+        "apiVersion": 1,
+        "modelVersion": 3,
+        "operations": ["search", "symbol", "callers", "callees", "importers", "implementers", "references", "routes", "tests", "path", "impact", "outline", "packages", "cycles", "changes", "unknowns", "explain", "status", "capabilities"],
+        "generation": null,
+        "graph_status": "ok",
+        "graph_reason": "the graph folder is not used: EPERM: operation not permitted, fchmod",
+        "graph_mode": "fresh"
+      },
+      "commands": {
+        "version": {
+          "argv": ["openqodex", "--version"],
+          "stdout": "0.29.0\n",
+          "exit_code": 0
+        },
+        "capabilities": {
+          "argv": ["openqodex", "graph", "capabilities", "--json", "--cwd", "<synthetic-repo>"],
+          "response": {
+            "apiVersion": 1,
+            "kind": "capabilities",
+            "error": null,
+            "items": [{"apiVersion": 1, "modelVersion": 3, "operations": ["search", "symbol", "callers", "callees", "importers", "implementers", "references", "routes", "tests", "path", "impact", "outline", "packages", "cycles", "changes", "unknowns", "explain", "status", "capabilities"]}],
+            "graph": {"generation": null, "status": "ok", "mode": "fresh", "reasons": ["the graph folder is not used: EPERM: operation not permitted, fchmod"]}
+          }
+        },
+        "build_full": {
+          "argv": ["openqodex", "graph", "build", "--full", "--json", "--cwd", "<synthetic-repo>"],
+          "response": {
+            "apiVersion": 1,
+            "kind": "status",
+            "error": null,
+            "items": [{"status": "ok", "generation": null}],
+            "graph": {"generation": null, "status": "ok", "mode": "fresh", "reasons": ["the graph folder is not used: EPERM: operation not permitted, fchmod"]}
+          },
+          "stderr": ["openqodex: building in memory only; nothing is kept"]
+        },
+        "status": {
+          "argv": ["openqodex", "graph", "status", "--json", "--cwd", "<synthetic-repo>"],
+          "response": {
+            "apiVersion": 1,
+            "kind": "status",
+            "error": null,
+            "items": [{"status": "ok", "generation": null}],
+            "graph": {"generation": null, "status": "ok", "mode": "fresh", "reasons": ["the graph folder is not used: EPERM: operation not permitted, fchmod"]}
+          }
+        },
+        "changes": {
+          "argv": ["openqodex", "graph", "changes", "--base", "<pinned-base-commit>", "--json", "--cwd", "<synthetic-repo>"],
+          "response": {
+            "apiVersion": 1,
+            "kind": "changes",
+            "error": null,
+            "items": [{"type": "removed", "id": "base:src/service.ts#getSchoolName@1:17", "file": "src/service.ts", "name": "getSchoolName", "kind": "function", "startLine": 1, "endLine": 1, "snapshot": "base"}],
+            "graph": {"generation": null, "status": "ok", "mode": "fresh", "reasons": ["the graph folder is not used: EPERM: operation not permitted, fchmod"]}
+          }
+        },
+        "callers": {
+          "argv": ["openqodex", "graph", "callers", "getSchoolName", "--file", "src/service.ts", "--depth", "1", "--limit", "20", "--json", "--cwd", "<synthetic-repo>"],
+          "response": {
+            "apiVersion": 1,
+            "kind": "callers",
+            "error": null,
+            "target": {"id": "src/service.ts#getSchoolName@1:17", "name": "getSchoolName", "kind": "function", "file": "src/service.ts", "line": 1},
+            "items": [{"from": "src/api.ts#report@2:17", "to": "src/service.ts#getSchoolName@1:17", "kind": "calls", "depth": 1, "site": {"file": "src/api.ts", "line": 2, "tier": "certain", "evidence": "import"}, "fromName": "report", "toName": "getSchoolName"}],
+            "graph": {"generation": null, "status": "ok", "mode": "fresh", "reasons": ["the graph folder is not used: EPERM: operation not permitted, fchmod"]}
+          }
+        },
+        "tests": {
+          "argv": ["openqodex", "graph", "tests", "getSchoolName", "--limit", "20", "--json", "--cwd", "<synthetic-repo>"],
+          "response": {
+            "apiVersion": 1,
+            "kind": "tests",
+            "error": null,
+            "items": [],
+            "leads": [{"id": "tests/api.test.ts", "name": "api.test.ts", "kind": "file", "file": "tests/api.test.ts", "line": 1}],
+            "listIncomplete": true,
+            "graph": {"generation": null, "status": "ok", "mode": "fresh", "reasons": ["the graph folder is not used: EPERM: operation not permitted, fchmod"]}
+          }
+        },
+        "impact": {
+          "argv": ["openqodex", "graph", "impact", "getSchoolName", "--limit", "20", "--json", "--cwd", "<synthetic-repo>"],
+          "response": {
+            "apiVersion": 1,
+            "kind": "impact",
+            "error": null,
+            "items": [{"type": "caller", "seed": "src/service.ts#getSchoolName@1:17", "hops": [{"from": "src/api.ts#report@2:17", "to": "src/service.ts#getSchoolName@1:17", "kind": "calls", "depth": 1, "site": {"file": "src/api.ts", "line": 2, "tier": "certain", "evidence": "import"}}]}],
+            "graph": {"generation": null, "status": "ok", "mode": "fresh", "reasons": ["the graph folder is not used: EPERM: operation not permitted, fchmod"]}
+          }
+        }
+      },
+      "commands_documented_but_not_exercised": ["--generation", "--cursor"],
+      "qualification_limit": "Windows filesystem could not persist .openqodex/graph because fchmod returned EPERM; every observed generation was null. Real collection remains disabled."
+    }
+  }
+}
