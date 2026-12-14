@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "required_checks": ["secret-scan"],
+  "surface_checks": {
+    "authorization": ["authorization-tests"],
+    "tenant": ["authorization-tests"],
+    "database": ["database-lint", "database-policy-tests"],
+    "api": ["api-contract-tests"],
+    "frontend": ["lint"],
+    "private-data": ["data-handling-tests"],
+    "secrets": ["secret-scan"],
+    "supply-chain": ["dependency-scan"],
+    "ci": ["workflow-analysis"]
+  },
+  "require_registry": false
+}

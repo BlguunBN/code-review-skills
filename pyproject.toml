@@ -38,6 +38,7 @@ py-modules = ["reviewgate"]
     "skills/code-quality-gate/references/examples/profiles/python.json",
     "skills/code-quality-gate/references/examples/profiles/supabase.json",
     "skills/code-quality-gate/references/examples/profiles/typescript-react.json",
+    "skills/code-quality-gate/references/examples/profiles/v5-web.json",
 ]
 "share/reviewgate/skills/code-quality-gate/references/security" = [
     "skills/code-quality-gate/references/security/api-security.md",
@@ -58,6 +59,7 @@ py-modules = ["reviewgate"]
     "skills/code-quality-gate/scripts/review_findings.py",
     "skills/code-quality-gate/scripts/review_workspace.py",
     "skills/code-quality-gate/scripts/oq_graph.py",
+    "skills/code-quality-gate/scripts/impact.py",
     "skills/code-quality-gate/scripts/runners.py",
     "skills/code-quality-gate/scripts/scanners.py",
     "skills/code-quality-gate/scripts/store.py",
