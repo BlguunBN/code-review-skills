@@ -58,6 +58,7 @@ def runtime_names():
         "review_workspace.py",
         "oq_graph.py",
         "impact.py",
+        "review_context.py",
         "verify-report.py",
         "store.py",
         "runners.py",
