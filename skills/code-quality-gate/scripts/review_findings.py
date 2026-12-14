@@ -7,6 +7,8 @@ coverage extraction from reviewer evidence. Stdlib only.
 """
 
 import hashlib
+import os
+import tempfile
 import importlib.util
 import json
 from pathlib import Path, PurePosixPath
@@ -30,7 +32,16 @@ def load_json(path):
 def write_json(path, value):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8", newline="\n")
+    stream = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
+    temporary = Path(stream.name)
+    try:
+        with stream:
+            stream.write((json.dumps(value, indent=2) + "\n").encode())
+            stream.flush()
+            os.fsync(stream.fileno())
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def sha256_file(path):

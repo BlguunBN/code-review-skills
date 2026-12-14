@@ -53,6 +53,8 @@ class CliV4Tests(unittest.TestCase):
         }), encoding="utf-8", newline="\n")
         self.config_path = self.root / "review-config.json"
         self.config_path.write_text(json.dumps({
+            "input_sha256": {str(path): hashlib.sha256(path.read_bytes()).hexdigest()
+                             for path in self.bin.glob("*.py")},
             "executables": {
                 "gitleaks": [sys.executable, str(self.bin / "fake_gitleaks.py")],
                 "osv-scanner": [sys.executable, str(self.bin / "fake_osv.py")],
@@ -173,9 +175,10 @@ class CliV4Tests(unittest.TestCase):
         self.addCleanup(restore_key)
         self.write("README.md", "candidate\n")
         sha = hashlib.sha256(self.policy.read_bytes()).hexdigest()
+        pin = hashlib.sha256(self.config_path.read_bytes()).hexdigest()
         strict_run = self.cli("run", "--repo", self.repo, "--run-dir", self.run_dir,
                               "--profile", self.policy, "--policy-sha256", sha,
-                              "--config", self.config_path, "--strict")
+                              "--config", self.config_path, "--config-sha256", pin, "--strict")
         self.assertIn(strict_run.returncode, (0, 1), strict_run.stderr)
         plan = json.loads((self.run_dir / "plan.json").read_text(encoding="utf-8"))
         primary_raw = self.run_dir / "raw" / "primary.json"
@@ -201,17 +204,17 @@ class CliV4Tests(unittest.TestCase):
         self.assertEqual(attested.returncode, 0, attested.stderr)
         pending = self.cli("pre-pr", "--repo", self.repo, "--run-dir", self.run_dir,
                            "--profile", self.policy, "--policy-sha256", sha,
-                           "--config", self.config_path, "--json")
+                           "--config", self.config_path, "--config-sha256", pin, "--json")
         self.assertEqual(pending.returncode, 1, pending.stderr)
         self.assertEqual(json.loads(pending.stdout)["readiness"], "pending_attestation")
         unpinned = self.cli("pre-pr", "--repo", self.repo, "--run-dir", self.run_dir,
                             "--profile", self.policy, "--policy-sha256", sha,
-                            "--config", self.config_path, "--attestation", attestation, "--json")
+                            "--config", self.config_path, "--config-sha256", pin, "--attestation", attestation, "--json")
         self.assertEqual(unpinned.returncode, 2, unpinned.stderr)
         attestation_sha = hashlib.sha256(attestation.read_bytes()).hexdigest()
         verified = self.cli("pre-pr", "--repo", self.repo, "--run-dir", self.run_dir,
                             "--profile", self.policy, "--policy-sha256", sha,
-                            "--config", self.config_path, "--attestation", attestation,
+                            "--config", self.config_path, "--config-sha256", pin, "--attestation", attestation,
                             "--attestation-sha256", attestation_sha, "--json")
         self.assertEqual(verified.returncode, 0, verified.stderr)
         self.assertEqual(json.loads(verified.stdout)["readiness"], "verified_pass")

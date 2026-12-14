@@ -26,6 +26,7 @@ from scanners import Step, bind_step, discard_copy, disposable_copy, store_step
 from store import load_json, require, say
 def _job_error_step(kind, ctx, message):
     step = Step(f"review:{kind}", kind, ctx["versions"].get(kind))
+    bind_step(step, kind, ctx)
     step.data["status_note"] = message
     log = ctx["raw_dir"] / f"{kind}.log"
     log.write_text(message + "\n", encoding="utf-8")

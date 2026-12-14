@@ -96,16 +96,87 @@ def coverage_entries_from_records(records, covered_paths, evidence):
     return entries
 
 
+def tree_sha256(path):
+    path = Path(path)
+    digest = hashlib.sha256()
+    for entry in sorted(p for p in path.rglob("*") if p.is_file()):
+        digest.update(entry.relative_to(path).as_posix().encode())
+        digest.update(entry.read_bytes())
+    return digest.hexdigest()
+
+
+def _findings_digest(findings, step=None):
+    """Digest over execution-owned finding fields (excludes triage-mutable state)."""
+    step = step or {}
+    rows = []
+    for finding in findings or []:
+        if not isinstance(finding, dict):
+            rows.append(("invalid", repr(finding)))
+            continue
+        occurrences = sorted(
+            (str(o.get("source", "")), str(o.get("native_id") or ""), o.get("line"))
+            for o in (finding.get("occurrences") or []) if isinstance(o, dict))
+        rows.append((str(finding.get("fingerprint", "")), str(finding.get("rule", "")),
+                     str(finding.get("path", "")), str(finding.get("symbol", "")),
+                     finding.get("line"), str(finding.get("severity", "")),
+                     str(finding.get("category", "")), occurrences))
+    rows.sort(key=lambda row: json.dumps(row, default=str))
+    payload = {"findings": rows,
+               "schema_identity_sha256": step.get("schema_identity_sha256"),
+               "expected_schema_sha256": step.get("expected_schema_sha256"),
+               "schema_identity_mismatch": step.get("schema_identity_mismatch")}
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def manifest_entry(step):
+    entry = {field: step.get(field) for field in (
+        "tool", "tool_version", "inputs_sha256", "executable_sha256", "implementation_sha256",
+        "outcome", "exit_code", "artifacts", "coverage_paths", "coverage_records", "packet_sha256")}
+    entry["findings_sha256"] = _findings_digest(step.get("findings") or [], step)
+    return entry
+
+
+def execution_manifest(plan, state):
+    from scanners import executable_identity
+
+    for name, digest in state.get("trusted_inputs", {}).items():
+        path = Path(name)
+        current = tree_sha256(path) if path.is_dir() else sha256_file(path) if path.is_file() else None
+        require(current == digest, f"operator input changed: {name}")
+    manifest = {}
+    for key, step in state["steps"].items():
+        require(isinstance(step, dict) and step.get("id") == key, "execution step identity mismatch")
+        require(step.get("plan_id") == plan["plan_id"] and step.get("snapshot_id") == plan["snapshot_id"]
+                and step.get("config_sha256") == state.get("config_sha256"),
+                f"stale execution inputs for {key}")
+        require(step.get("executable_parts"), f"unbound execution step for {key}")
+        _, digest = executable_identity(step["executable_parts"])
+        require(digest == step.get("executable_sha256"), f"executable changed for {key}")
+        manifest[key] = manifest_entry(step)
+    return manifest
+
+
 def assemble(run_dir, registry_path=None):
     run_dir = Path(run_dir).resolve()
     plan = load_json(run_dir / "plan.json")
     state = load_json(run_dir / "state.json")
     context_info = verify_context_packet(run_dir, state, plan)
+    if state["steps"] or "execution_manifest" in state:
+        require(state.get("execution_manifest") is not None, "execution incomplete or legacy state, resume first")
+        require(state["execution_manifest"] == execution_manifest(plan, state), "execution manifest mismatch")
+        for step in state["steps"].values():
+            for artifact in step["artifacts"]:
+                path = (run_dir / artifact["reference"]).resolve()
+                require(run_dir in path.parents and path.is_file() and sha256_file(path) == artifact["sha256"],
+                        f"execution artifact changed for {step['id']}")
     for ingested in state.get("reviews_ingested", []):
         if ingested["record"].get("snapshot_id") != plan["snapshot_id"]:
             raise ValueError("ingested review snapshot_id does not match the plan")
         if context_info and ingested.get("packet_sha256") != context_info["sha256"]:
             raise ValueError("ingested review packet_sha256 does not match the current context packet")
+        if "execution_manifest" in state:
+            require(ingested.get("findings_sha256") == _findings_digest(ingested.get("findings") or []),
+                    "ingested review findings changed")
     steps = {key: value for key, value in state["steps"].items() if not key.startswith("review:")}
     merged = {}
     for step in state["steps"].values():
@@ -142,6 +213,13 @@ def assemble(run_dir, registry_path=None):
                         "finding_refs": [] if step["outcome"] == "error" else sorted(f["fingerprint"] for f in step["findings"]),
                         "coverage": coverage,
                         "execution": execution_record(step)})
+    # Attestation covers the report bytes, so include the manifest binding
+    # even when a different tool/config produces identical scanner output.
+    if plan.get("strict") and state["steps"]:
+        binding = gate.fingerprint([state["config_sha256"], state["execution_manifest"]])
+        for record in checks + reviews:
+            if "execution" in record:
+                record["evidence"] += f" (execution manifest SHA-256 {binding})"
     for ingested in state.get("reviews_ingested", []):
         reviews.append(ingested["record"])
     if any(review["reviewer"] == "host-ingested" for review in reviews):
@@ -179,15 +257,11 @@ def ruleset_sha256s(config, repo, source):
         path = Path(path)
         if not path.is_absolute():
             in_source = Path(source) / path
-            path = in_source if in_source.exists() else Path(repo) / path
+            path = in_source if in_source.exists() or source else Path(repo) / path
         if path.is_file():
             return sha256_file(path)
         if path.is_dir():
-            digest = hashlib.sha256()
-            for entry in sorted(p for p in path.rglob("*") if p.is_file()):
-                digest.update(entry.relative_to(path).as_posix().encode())
-                digest.update(entry.read_bytes())
-            return digest.hexdigest()
+            return tree_sha256(path)
         return None
     semgrep_conf = ((config.get("semgrep") or {}).get("config") or "")
     if semgrep_conf:
@@ -376,7 +450,8 @@ def do_ingest(args):
         return name[: -len("-ingested")] if name.endswith("-ingested") else name
     state["reviews_ingested"] = [r for r in state.get("reviews_ingested", [])
                                  if _base_name(r["record"]["reviewer"]) != args.reviewer]
-    entry = {"record": record, "findings": findings}
+    entry = {"record": record, "findings": findings,
+             "findings_sha256": _findings_digest(findings)}
     if entry_packet:
         entry["packet_sha256"] = entry_packet
     state["reviews_ingested"].append(entry)

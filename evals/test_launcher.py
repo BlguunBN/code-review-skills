@@ -60,17 +60,38 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(result, self.installed)
         self.assertNotIn("REVIEWGATE_SCRIPTS", stderr)
 
+    def test_installed_launcher_ignores_override_even_for_doctor(self):
+        result, _ = self.resolve(argv=["doctor"], override=self.root / "elsewhere")
+        self.assertEqual(result, self.installed)
+
     def test_env_override_warns_and_wins_when_not_strict(self):
         override = self.root / "elsewhere"
-        result, stderr = self.resolve(argv=["doctor"], override=override)
+        result, stderr = self.resolve(prefix=self.root / "empty", argv=["doctor"], override=override)
         self.assertEqual(result, override)
         self.assertIn("trusted input", stderr)
 
+    def test_pre_pr_ignores_override_before_loading(self):
+        override = Path("untrusted")
+        result, stderr = self.resolve(prefix=self.root / "empty", argv=["pre-pr", "--json"], override=override)
+        self.assertNotEqual(result, override)
+        self.assertIn("ignored in strict mode", stderr)
+
     def test_env_override_ignored_under_strict(self):
         override = self.root / "elsewhere"
-        result, stderr = self.resolve(argv=["run", "--strict"], override=override)
-        self.assertEqual(result, self.installed)
+        result, stderr = self.resolve(prefix=self.root / "empty", argv=["run", "--strict"], override=override)
+        self.assertEqual(result, self.decoy)
         self.assertIn("ignored in strict mode", stderr)
+
+    def test_override_ignored_for_strict_sensitive_argv(self):
+        override = self.root / "elsewhere"
+        cases = (["assemble", "--run-dir", "x"], ["ingest-review", "--file", "x"], ["triage"],
+                 ["run", "--strict=true"], ["run", "--str"], ["review", "--strict"],
+                 ["resume", "--strict"], ["audit", "--strict"])
+        for argv in cases:
+            with self.subTest(argv=argv):
+                result, stderr = self.resolve(prefix=self.root / "empty", argv=argv, override=override)
+                self.assertNotEqual(result, override)
+                self.assertIn("ignored in strict mode", stderr)
 
     def test_dead_assets_branch_removed(self):
         layout = self.root / "assets-only"

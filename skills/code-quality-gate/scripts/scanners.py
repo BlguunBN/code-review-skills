@@ -78,10 +78,13 @@ def bind_step(step, executable, ctx):
         parts = [str(part) for part in executable]
     else:
         parts = [str(executable or step.data["tool"])]
-    if len(parts) > 1 and Path(parts[1]).is_file() and Path(parts[1]).suffix.lower() in (".py", ".js", ".sh", ".cmd", ".bat", ".ps1"):
-        parts = parts[:2]
-    else:
-        parts = parts[:1]
+    script_parts = []
+    for part in parts[1:]:
+        operand = part.split("=", 1)[1] if part.startswith("-") and "=" in part else part
+        if Path(operand).is_file() and Path(operand).suffix.lower() in (".py", ".js", ".sh", ".cmd", ".bat", ".ps1"):
+            script_parts.append(operand)
+            break
+    parts = parts[:1] + script_parts
     resolved, identity = executable_identity(parts)
     step.data["executable_parts"] = resolved
     step.data["executable_sha256"] = identity
@@ -219,7 +222,10 @@ def scanner_command(check_id, ctx):
         raw = ctx["raw_dir"] / "secret-scan.json"
         scope = ((ctx.get("plan") or {}).get("snapshot") or {}).get("scope")
         mode = "git" if scope == "committed" else "dir"
-        return "gitleaks", ["gitleaks", mode, str(source), "--report-format", "json",
+        rules = (config.get("gitleaks") or {}).get("config")
+        rules = rules if isinstance(rules, str) and rules else None
+        options = ["--config", str(Path(source) / rules)] if rules else []
+        return "gitleaks", ["gitleaks", mode, str(source), *options, "--report-format", "json",
                             "--report-path", str(raw), "--redact=100"], parse_gitleaks
     if check_id == "dependency-scan" and versions.get("osv-scanner"):
         raw = ctx["raw_dir"] / "dependency-scan.json"
@@ -248,7 +254,7 @@ def scanner_command(check_id, ctx):
         if not supabase_cfg.get("advisors_enabled"):
             return "supabase", None, None
         ref_path = Path(source) / "supabase" / ".temp" / "project-ref"
-        if not ref_path.is_file():
+        if not ref_path.is_file() and not ctx.get("plan"):
             ref_path = Path(ctx["repo"]) / "supabase" / ".temp" / "project-ref"
         linked = ref_path.read_text(encoding="utf-8").strip() if ref_path.is_file() else ""
         if linked and linked in (supabase_cfg.get("forbidden_project_refs") or []):
@@ -291,7 +297,9 @@ def step_reusable(step, ctx):
                     recomputed.extend(parser(load_json(run_root / artifact["reference"]), source))
         except (ValueError, OSError, KeyError):
             return False
-        if {item["fingerprint"] for item in dedupe(recomputed)} != {item["fingerprint"] for item in step.get("findings", [])}:
+        def _finding_key(item):
+            return (item.get("fingerprint"), item.get("severity"), item.get("category"))
+        if {_finding_key(item) for item in dedupe(recomputed)} != {_finding_key(item) for item in step.get("findings", [])}:
             return False
     current_version = ctx["versions"].get(step["tool"]) or "unknown"
     if step.get("tool_version") != current_version:

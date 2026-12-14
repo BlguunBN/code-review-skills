@@ -1,15 +1,6 @@
-"""reviewgate launcher.
+"""Launch the installed skill, falling back to a checkout or copied scripts.
 
-Resolves the code-quality-gate scripts directory and delegates to review.py.
-Resolution order:
-1. REVIEWGATE_SCRIPTS environment variable (trusted operator input only;
-   loaded unverified, so never set it from untrusted sources). Warns on
-   stderr when used, and is ignored when argv contains --strict.
-2. Installed share/ assets under sys.prefix (wheel install). An installed
-   copy wins over any checkout copy next to this file.
-3. <checkout>/skills/code-quality-gate/scripts next to this file (editable
-   install or plain checkout).
-4. Sibling scripts/ directory next to this file (copied layout).
+REVIEWGATE_SCRIPTS is a development override for non-strict checkouts only.
 """
 import importlib.util
 import os
@@ -17,22 +8,33 @@ import sys
 from pathlib import Path
 
 
+_STRICT_COMMANDS = {"assemble", "ingest-review", "triage"}
+
+
+def _strict_sensitive(argv):
+    tokens = [str(arg).split("=", 1)[0] for arg in argv]
+    if "pre-pr" in tokens or any(token in _STRICT_COMMANDS for token in tokens):
+        return True
+    return any(token.startswith("--s") and "--strict".startswith(token) for token in tokens)
+
+
 def _scripts_dir(argv=None):
     if argv is None:
         argv = sys.argv[1:]
+    here = Path(__file__).resolve().parent
+    installed = Path(sys.prefix) / "share" / "reviewgate" / "skills" / "code-quality-gate" / "scripts"
     override = os.environ.get("REVIEWGATE_SCRIPTS")
+    if (installed / "review.py").is_file():
+        if override:
+            print("reviewgate: REVIEWGATE_SCRIPTS ignored by installed launcher", file=sys.stderr)
+        return installed
     if override:
-        if "--strict" in argv:
-            print("reviewgate: REVIEWGATE_SCRIPTS ignored in strict mode (trusted input only)",
-                  file=sys.stderr)
+        if _strict_sensitive(argv):
+            print("reviewgate: REVIEWGATE_SCRIPTS ignored in strict mode", file=sys.stderr)
         else:
             print("reviewgate: using REVIEWGATE_SCRIPTS override (trusted input, loaded unverified)",
                   file=sys.stderr)
             return Path(override).expanduser()
-    here = Path(__file__).resolve().parent
-    installed = Path(sys.prefix) / "share" / "reviewgate" / "skills" / "code-quality-gate" / "scripts"
-    if (installed / "review.py").is_file():
-        return installed
     checkout = here / "skills" / "code-quality-gate" / "scripts"
     if (checkout / "review.py").is_file():
         return checkout
@@ -43,7 +45,7 @@ def main(argv=None):
     scripts = _scripts_dir(argv)
     target = scripts / "review.py"
     if not target.is_file():
-        print(f"reviewgate: review.py not found under {scripts}; set REVIEWGATE_SCRIPTS", file=sys.stderr)
+        print(f"reviewgate: review.py not found under {scripts}", file=sys.stderr)
         return 2
     spec = importlib.util.spec_from_file_location("reviewgate_cli", target)
     module = importlib.util.module_from_spec(spec)

@@ -76,7 +76,24 @@ def records(data):
     return data.rstrip(b"\0").split(b"\0") if data else []
 
 
-def snapshot(args):
+SOURCE_LIMIT = 512 * 1024
+
+
+def inspect_blobs(root, entries, paths, reasons):
+    for meta, name in entries:
+        if name not in paths or not name.lower().endswith(b".py"):
+            continue
+        mode, oid = meta[:2]
+        if mode.startswith(b"100"):
+            path = os.fsdecode(name)
+            if int(git(root, "cat-file", "-s", oid.decode())) > SOURCE_LIMIT:
+                reasons.append(f"oversized-source:{path}")
+            else:
+                reasons.extend(python_signals(path, git(root, "cat-file", "blob", oid.decode())))
+
+
+def snapshot(args, reasons=None):
+    reasons = [] if reasons is None else reasons
     root = Path(os.fsdecode(git(args.repo, "rev-parse", "--show-toplevel").rstrip(b"\r\n"))).resolve()
     require(args.scope == "committed" or args.candidate == "HEAD", "--candidate applies to committed reviews")
     require(args.scope != "committed" or args.base, "committed scope requires --base")
@@ -88,7 +105,14 @@ def snapshot(args):
     state = {"scope": args.scope, "target": target, "base": base, "head": head, "index": None, "working": None}
     diff = ("diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--ignore-submodules=none", "--name-only", "-z")
     if args.scope == "committed":
-        paths = records(git(root, *diff, base, head, "--"))
+        # Raw diff pairs contain the destination mode and full blob ID.
+        raw = records(git(root, *diff[:-2], "--raw", "--no-abbrev", "-z", base, head, "--"))
+        paths = raw[1::2]
+        entries = []
+        for header, name in zip(raw[::2], paths, strict=True):
+            _, mode, _, oid, _ = header.split()
+            entries.append(((mode, oid), name))
+        inspect_blobs(root, entries, set(paths), reasons)
         return state, sorted(map(os.fsdecode, paths))
 
     index = git(root, "ls-files", "--stage", "-z")
@@ -96,6 +120,8 @@ def snapshot(args):
     require(all(meta.split()[-1] == b"0" for meta, _ in entries), "unmerged index cannot be reviewed")
     state["index"] = hashlib.sha256(index).hexdigest()
     paths = set(records(git(root, *diff, "--cached", base, "--")))
+    if args.scope == "staged":
+        inspect_blobs(root, ((meta.split(), name) for meta, name in entries), paths, reasons)
     if args.scope == "working":
         require(all(not meta.startswith(b"160000 ") for meta, _ in entries), "working scope with submodules is unsupported")
         tags = records(git(root, "ls-files", "-v", "-z"))
@@ -113,7 +139,14 @@ def snapshot(args):
                 content.append((relative, "symlink", os.readlink(path)))
             elif path.is_file():
                 with path.open("rb") as file:
-                    content.append((relative, path.stat().st_mode & 0o111, hashlib.file_digest(file, "sha256").hexdigest()))
+                    digest = hashlib.sha256()
+                    if name in paths and name.lower().endswith(b".py"):
+                        source = file.read(SOURCE_LIMIT + 1)
+                        digest.update(source)
+                        reasons.extend(python_signals(relative, source))
+                    for chunk in iter(lambda: file.read(256 * 1024), b""):
+                        digest.update(chunk)
+                    content.append((relative, path.stat().st_mode & 0o111, digest.hexdigest()))
             else:
                 require(not path.exists(), f"unsupported working path: {relative}")
                 content.append((relative, "absent"))
@@ -175,58 +208,56 @@ def matches(path, pattern):
     return fnmatchcase(path, pattern) or (pattern.startswith("**/") and fnmatchcase(path, pattern[3:]))
 
 
-def content_signals(repo, paths):
-    """Content-aware escalation reasons (WP-8). Filename surfaces stay the
-    floor; these signals only escalate risk and are recorded in the plan."""
+def python_signals(path, source):
+    if len(source) > SOURCE_LIMIT:
+        return [f"oversized-source:{path}"]
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError, RecursionError):
+        return [f"unparsed-source:{path}"]
     reasons = []
+    seen = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            roots = [alias.name.split(".")[0] for alias in node.names]
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            roots = [node.module.split(".")[0]]
+        else:
+            roots = []
+        for root in roots:
+            if root in SENSITIVE_IMPORTS and root not in seen:
+                seen.add(root)
+                reasons.append(f"sensitive-import:{path}:{root}")
+        names = []
+        if isinstance(node, ast.Name):
+            names.append(node.id)
+        elif isinstance(node, ast.Attribute):
+            names.append(node.attr)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.append(node.name)
+        for name in names:
+            parts = {part for part in re.split(r"[^a-z0-9]+", name.lower()) if part} | {name.lower()}
+            if parts & SENSITIVE_PARTS and name not in seen:
+                seen.add(name)
+                reasons.append(f"sensitive-symbol:{path}:{name}")
+    return reasons
+
+
+def content_signals(repo, paths, head, reasons):
     for path in paths:
         if PurePosixPath(path).name.lower() in MANIFEST_NAMES:
             reasons.append(f"manifest-change:{path}")
-        if PurePosixPath(path).suffix.lower() != ".py":
-            continue
-        target = Path(repo).joinpath(*PurePosixPath(path).parts)
-        try:
-            source = target.read_bytes()[:512 * 1024]
-        except OSError:
-            continue
-        try:
-            tree = ast.parse(source.decode(errors="replace"))
-        except (SyntaxError, ValueError):
-            continue
-        seen = set()
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                roots = [alias.name.split(".")[0] for alias in node.names]
-            elif isinstance(node, ast.ImportFrom) and node.module:
-                roots = [node.module.split(".")[0]]
-            else:
-                roots = []
-            for root in roots:
-                if root in SENSITIVE_IMPORTS and root not in seen:
-                    seen.add(root)
-                    reasons.append(f"sensitive-import:{path}:{root}")
-            names = []
-            if isinstance(node, ast.Name):
-                names.append(node.id)
-            elif isinstance(node, ast.Attribute):
-                names.append(node.attr)
-            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                names.append(node.name)
-            for name in names:
-                parts = {part for part in re.split(r"[^a-z0-9]+", name.lower()) if part} | {name.lower()}
-                if parts & SENSITIVE_PARTS and name not in seen:
-                    seen.add(name)
-                    reasons.append(f"sensitive-symbol:{path}:{name}")
     if paths:
-        try:
-            log = git(repo, "log", "--name-only", "--format=", "-30", "--", *paths)
-        except ValueError:
-            log = b""
+        # Bound argv on Windows as well as POSIX. Escalate instead of silently
+        # losing churn analysis when the changed path list is too large.
+        if sum(len(path.encode("utf-8", "surrogateescape")) + 3 for path in paths) > 24000:
+            return sorted(set(reasons + ["large-change:history-limit"]))
+        log = git(repo, "--literal-pathspecs", "log", "--name-only", "-z", "--format=", "-30", head, "--", *paths)
         touched = {path: 0 for path in paths}
-        for line in log.decode(errors="replace").splitlines():
-            line = line.strip()
-            if line in touched:
-                touched[line] += 1
+        for name in records(log):
+            path = os.fsdecode(name)
+            if path in touched:
+                touched[path] += 1
         reasons.extend(f"high-churn:{path}" for path, count in touched.items() if count >= 5)
     return sorted(set(reasons))
 
@@ -235,7 +266,8 @@ def make_plan(args):
     require(not args.strict or (args.profile and args.policy_sha256), "strict mode requires --profile and --policy-sha256")
     require(not args.policy_sha256 or args.profile, "--policy-sha256 requires --profile")
     policy = load_policy(args.profile, args.policy_sha256)
-    state, paths = snapshot(args)
+    reasons = []
+    state, paths = snapshot(args, reasons)
     routed = {}
     for name, patterns in SURFACES.items():
         rules = (*patterns, *policy.get("surfaces", {}).get(name, []))
@@ -245,7 +277,7 @@ def make_plan(args):
     boundaries = {name: paths if name in args.surface else routed[name] for name in surfaces & HIGH_SURFACES}
     if high_paths or args.min_risk == "high":
         boundaries["change-wide"] = paths if args.min_risk == "high" else high_paths
-    reasons = content_signals(args.repo, paths)
+    reasons = content_signals(args.repo, paths, state["head"], reasons)
     if reasons:
         boundaries["change-wide"] = paths
     risk = "high" if boundaries else args.min_risk

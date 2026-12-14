@@ -149,6 +149,8 @@ class ReviewCliTests(unittest.TestCase):
             "openqodex": [sys.executable, str(self.bin / "fake_openqodex.py")],
         }, "providers": {"openqodex": {"enabled": True}}}
         config.update(extra)
+        config["input_sha256"] = {str(path): hashlib.sha256(path.read_bytes()).hexdigest()
+                                  for path in self.bin.glob("*.py")}
         path = self.root / "review-config.json"
         path.write_text(json.dumps(config), encoding="utf-8")
         return path
@@ -158,7 +160,8 @@ class ReviewCliTests(unittest.TestCase):
                               env=env or self.env, cwd=self.repo)
 
     def run_cli(self, config=None, strict=False, run_dir=None, env=None):
-        args = ["run", "--repo", self.repo, "--run-dir", run_dir or self.run_dir, "--config", config or self.config(),
+        config = config or self.config()
+        args = ["run", "--repo", self.repo, "--run-dir", run_dir or self.run_dir, "--config", config,
                 "--profile", self.policy]
         if env is not None:
             run_env = dict(self.env); run_env.update(env)
@@ -166,7 +169,8 @@ class ReviewCliTests(unittest.TestCase):
         else:
             args_env = None
         if strict:
-            args += ["--strict", "--policy-sha256", hashlib.sha256(self.policy.read_bytes()).hexdigest()]
+            args += ["--config-sha256", hashlib.sha256(config.read_bytes()).hexdigest(),
+                     "--strict", "--policy-sha256", hashlib.sha256(self.policy.read_bytes()).hexdigest()]
         return self.cli(*args, env=args_env)
 
     def report(self):
@@ -351,6 +355,63 @@ class ReviewCliTests(unittest.TestCase):
         primary = [review for review in self.report()["reviews"] if review["role"] == "primary"]
         self.assertTrue(primary)
         self.assertTrue(all(review["status"] == "INCOMPLETE" for review in primary))
+
+    def test_strict_rejects_candidate_scanner_inputs_before_probe(self):
+        self.write("rules.yml", "rules: []\n")
+        result = self.run_cli(self.config(semgrep={"config": "rules.yml"}), strict=True)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("operator file", result.stderr)
+        self.assertFalse(self.counter_lines())
+
+    def test_assemble_rejects_stale_manifest_and_modified_evidence(self):
+        self.write("plain.py", "x = 1\n")
+        self.run_cli()
+        path = self.run_dir / "state.json"
+        state = json.loads(path.read_text())
+        original = path.read_bytes()
+        state["steps"]["review:stale"] = state["steps"]["review:openqodex"]
+        path.write_text(json.dumps(state))
+        self.assertEqual(self.cli("assemble", "--run-dir", self.run_dir).returncode, 2)
+        path.write_bytes(original)
+        (self.run_dir / "raw" / "secret-scan.json").write_text("[]")
+        result = self.cli("assemble", "--run-dir", self.run_dir)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("artifact changed", result.stderr)
+
+    def test_revoked_deepsec_authorization_discards_old_execution(self):
+        self.write("README.md", "candidate\n")
+        config = self.config(providers={"deepsec": {"enabled": True, "command": [
+            sys.executable, str(self.bin / "fake_deepsec.py"), "{out}"]}})
+        result = self.cli("run", "--repo", self.repo, "--run-dir", self.run_dir, "--config", config,
+                          "--profile", self.policy, "--authorize-deepsec")
+        self.assertIn(result.returncode, (0, 1), result.stderr)
+        self.assertIn("deepsec", self.counter_lines())
+        result = self.run_cli(config)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        step = json.loads(result.stdout)["steps"]["review:deepsec"]
+        self.assertEqual(step["outcome"], "error")
+        self.assertEqual(self.counter_lines().count("deepsec"), 1)
+
+    def test_changed_scanner_script_invalidates_resume(self):
+        self.write("README.md", "candidate\n")
+        config = self.config()
+        self.run_cli(config)
+        script = self.bin / "fake_gitleaks.py"
+        script.write_text(FAKE_GITLEAKS + "\n# new implementation\n")
+        result = self.run_cli(config)
+        self.assertIn(result.returncode, (0, 1), result.stderr)
+        self.assertEqual(self.counter_lines().count("gitleaks"), 2)
+        self.assertIn("reused completed step dependency-scan", json.loads(result.stdout)["notes"])
+
+    def test_removed_provider_cannot_contribute_on_resume(self):
+        self.write("plain.py", "x = 1\n")
+        self.run_cli()
+        self.assertIn("openqodex", [r["reviewer"] for r in self.report()["reviews"]])
+        result = self.run_cli(self.config(providers={"openqodex": {"enabled": False}}))
+        self.assertIn(result.returncode, (0, 1), result.stderr)
+        self.assertNotIn("openqodex", [r["reviewer"] for r in self.report()["reviews"]])
+        state = json.loads((self.run_dir / "state.json").read_text())
+        self.assertNotIn("review:openqodex", state["steps"])
 
     def test_error_outcome_step_is_retried_not_reused(self):
         self.write("README.md", "candidate\n")
@@ -566,6 +627,50 @@ class ReviewCliTests(unittest.TestCase):
         state_path.write_text(json.dumps(state), encoding="utf-8")
         self.run_cli()
         self.assertEqual(self.counter_lines().count("gitleaks"), 2)
+
+    def test_tampered_state_severity_fails_assemble(self):
+        self.write("README.md", "candidate\n")
+        self.run_cli()
+        self.assertIn(self.cli("assemble", "--run-dir", self.run_dir).returncode, (0, 1))
+        state_path = self.run_dir / "state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        findings = state["steps"]["secret-scan"]["findings"]
+        self.assertTrue(findings)
+        findings[0]["severity"] = "info"
+        findings[0]["state"] = "refuted"
+        state_path.write_text(json.dumps(state), encoding="utf-8")
+        result = self.cli("assemble", "--run-dir", self.run_dir)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("manifest", result.stdout + result.stderr)
+
+    def test_strict_opt_equals_script_requires_pin(self):
+        evil = self.root / "evil.py"
+        evil.write_text("raise SystemExit(0)\n", encoding="utf-8")
+        config = self.config(commands={"custom-check": {"argv": [sys.executable, f"--script={evil}"]}})
+        result = self.run_cli(config=config, strict=True)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("input_sha256", result.stdout + result.stderr)
+        data = json.loads(config.read_text(encoding="utf-8"))
+        data["input_sha256"][str(evil)] = hashlib.sha256(evil.read_bytes()).hexdigest()
+        config.write_text(json.dumps(data), encoding="utf-8")
+        accepted = self.run_cli(config=config, strict=True)
+        self.assertIn(accepted.returncode, (0, 1))
+        self.assertNotIn("input_sha256", accepted.stdout + accepted.stderr)
+
+    def test_error_step_is_bound_and_tamper_fails_assemble(self):
+        self.write("README.md", "candidate\n")
+        self.run_cli(env={"FAKE_GITLEAKS_VERSION": "banana"})
+        state_path = self.run_dir / "state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        step = state["steps"]["secret-scan"]
+        self.assertEqual(step["outcome"], "error")
+        plan = json.loads((self.run_dir / "plan.json").read_text(encoding="utf-8"))
+        self.assertEqual(step["plan_id"], plan["plan_id"])
+        self.assertTrue(step.get("config_sha256"))
+        self.assertTrue(step.get("executable_parts"))
+        step["plan_id"] = "bogus-plan"
+        state_path.write_text(json.dumps(state), encoding="utf-8")
+        self.assertEqual(self.cli("assemble", "--run-dir", self.run_dir).returncode, 2)
 
     def test_semgrep_config_resolves_inside_workspace(self):
         fake = self.bin / "fake_semgrep.py"

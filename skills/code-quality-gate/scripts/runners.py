@@ -340,6 +340,58 @@ def do_plan(args, run_dir=None):
     return plan, 0
 
 
+def strict_inputs(config, repo, run_dir, source, root):
+    """Check direct operator inputs before even running version probes."""
+    inputs = {}
+    pins = config.get("input_sha256", {})
+    require(isinstance(pins, dict), "input_sha256 must be an object")
+    script_suffixes = (".py", ".js", ".sh", ".cmd", ".bat", ".ps1")
+
+    def section(name):
+        value = config.get(name)
+        return value if isinstance(value, dict) else {}
+
+    def operator_file(value):
+        require(isinstance(value, str) and value, "operator input paths must be non-empty strings")
+        path = Path(value).resolve()
+        require(Path(value).is_absolute() and (path.is_file() or path.is_dir()) and not path.is_relative_to(repo)
+                and not path.is_relative_to(run_dir), f"expected external absolute operator file: {value}")
+        digest = store.tree_sha256(path) if path.is_dir() else sha256_file(path)
+        if value in pins or not (root and path.is_relative_to(root)):
+            require(pins.get(value) == digest, f"missing or incorrect input_sha256 for {value}")
+        inputs[str(path)] = digest
+
+    for tool in ("semgrep", "gitleaks"):
+        rules = section(tool).get("config")
+        if rules:
+            operator_file(rules)
+    if (source / ".gitleaks.toml").exists():
+        require(section("gitleaks").get("config"), "candidate .gitleaks.toml requires operator rules")
+    commands = [executable_prefix(name, config) for name in config.get("executables", {})]
+    for command in section("commands").values():
+        argv = command.get("argv") if isinstance(command, dict) else command
+        require(isinstance(argv, list), "strict commands require argv arrays")
+        commands.append(argv)
+    deepsec = section("providers").get("deepsec")
+    commands.extend([section("supabase").get("schema_identity_command"),
+                     deepsec.get("command") if isinstance(deepsec, dict) else None])
+    for argv in commands:
+        if not argv:
+            continue
+        require(isinstance(argv, list) and all(isinstance(arg, str) for arg in argv),
+                "strict commands require argv string arrays")
+        if argv[0] != sys.executable:
+            operator_file(argv[0])
+        for arg in argv[1:]:
+            operand = arg.split("=", 1)[1] if arg.startswith("-") and "=" in arg else arg
+            if operand.startswith("-"):
+                continue
+            if Path(operand).suffix.lower() in script_suffixes or Path(operand).is_file() \
+                    or Path(operand).is_dir() or (source / operand).is_file():
+                operator_file(operand)
+    return inputs
+
+
 def do_run(args):
     from scanners import Step, discard_copy, disposable_copy, execute_scanner, scanner_command, step_reusable, store_step, unavailable_step
     from providers import _job_error_step, run_ai_review
@@ -360,33 +412,43 @@ def do_run(args):
     if getattr(args, "strict", False) and not config_path and (repo_candidate / "reviewgate.json").is_file():
         raise ValueError("strict execution requires an explicit operator --config; "
                          "candidate reviewgate.json is not trusted")
-    if getattr(args, "strict", False) and config_path:
+    strict = getattr(args, "strict", False)
+    pin = getattr(args, "config_sha256", None)
+    trusted = os.environ.get("REVIEWGATE_TRUSTED_CONFIG")
+    root = Path(trusted).resolve() if trusted else None
+    if strict:
+        require(config_path, "strict execution requires an explicit operator --config")
         cfg = Path(config_path).resolve()
-        pin = getattr(args, "config_sha256", None)
-        if pin and (not cfg.is_file() or hashlib.sha256(cfg.read_bytes()).hexdigest() != pin):
-            raise ValueError("explicit --config digest does not match the --config-sha256 pin")
-        trusted_root = os.environ.get("REVIEWGATE_TRUSTED_CONFIG")
-        if trusted_root and not pin and not cfg.is_relative_to(Path(trusted_root).resolve()):
-            raise ValueError("strict execution requires --config under REVIEWGATE_TRUSTED_CONFIG "
-                             "or pinned with --config-sha256")
-        if cfg.is_relative_to(repo_candidate) and not pin:
-            raise ValueError("strict execution refuses an in-repository --config "
-                             "without a --config-sha256 pin")
+        require(pin or (root and cfg.is_relative_to(root) and not cfg.is_relative_to(repo_candidate)),
+                "strict execution requires a --config-sha256 pin or external REVIEWGATE_TRUSTED_CONFIG")
+    require(not pin or config_path, "--config-sha256 requires --config")
     config_source = "explicit" if config_path else "none"
     if not config_path and (repo_candidate / "reviewgate.json").is_file():
         config_path = str(repo_candidate / "reviewgate.json")
         config_source = "candidate-proposed"
-    config, _ = load_config(config_path)
+    config, digest = store.gate.read_document(config_path) if config_path else ({}, None)
+    require(not pin or digest == pin, "explicit --config digest does not match the --config-sha256 pin")
     plan, code = do_plan(args, run_dir)
     if plan is None:
         return code
     repo = Path(args.repo).resolve()
     source = _workspace.materialize(repo, plan, run_dir)
     budgets = config.get("budgets") or {}
+    operator_config = config
+    trusted_inputs = strict_inputs(config, repo, run_dir, source, root) if strict else {}
+    if strict:
+        # Keep PATH discovery out of candidate and disposable working directories.
+        config = dict(config, executables=dict(config.get("executables", {})))
+        for name in (*TOOL_SPECS, "git"):
+            if name not in config["executables"] and (found_path := shutil.which(name)):
+                path = Path(found_path).resolve()
+                require(not path.is_relative_to(repo) and not path.is_relative_to(run_dir),
+                        f"refusing candidate executable: {path}")
+                config["executables"][name] = [str(path)]
     context_info = prepare_context({"repo": repo, "source": source, "run_dir": run_dir,
                                     "config": config, "plan": plan, "config_source": config_source,
-                                    "config_path": config_path, "config_digest": (sha256_file(Path(config_path)) if config_path else None),
-                                    "config_pinned": bool(getattr(args, "config_sha256", None))})
+                                    "config_path": config_path, "config_digest": digest,
+                                    "config_pinned": bool(pin)})
     sched_mode = plan["mode"]
     if context_info and context_info.get("mode") in ("FAST", "STANDARD", "DEEP", "ARCHITECTURE"):
         order = ("FAST", "STANDARD", "DEEP", "ARCHITECTURE")
@@ -402,8 +464,7 @@ def do_run(args):
                                                                    "raw_dir": run_dir / "raw"})
             if check_id not in check_ids and (tool_name or check_id in commands_config):
                 check_ids.append(check_id)
-    config_subset = {key: config.get(key) for key in ("commands", "executables", "providers", "semgrep", "gitleaks", "supabase")}
-    config_sha256 = hashlib.sha256(json.dumps(config_subset, sort_keys=True, default=str).encode()).hexdigest()
+    config_sha256 = store.gate.fingerprint([digest, trusted_inputs, getattr(args, "authorize_deepsec", False)])
     ctx = {"repo": repo, "source": source, "run_dir": run_dir, "raw_dir": run_dir / "raw", "config": config,
            "versions": versions, "plan": plan, "timeout": int(budgets.get("tool_timeout_seconds", 600)),
            "ai_timeout": int(budgets.get("ai_timeout_seconds", 1800)), "config_sha256": config_sha256,
@@ -412,8 +473,16 @@ def do_run(args):
            "canonical": True, "verify_after": True,
            "packet_sha256": (context_info or {}).get("sha256")}
     state = load_json(run_dir / "state.json")
+    manifest = state.get("execution_manifest") or {}
+    previous = {key: step for key, step in state["steps"].items()
+                if step.get("id") == key and manifest.get(key) == store.manifest_entry(step)}
+    state["steps"] = {}
+    state.pop("last_readiness", None)
+    state["execution_manifest"] = None
     state["config_sha256"] = config_sha256
     state["config_source"] = config_source
+    state["trusted_inputs"] = trusted_inputs
+    state["config_file_sha256"] = digest
     if context_info:
         state["v5_context"] = {**context_info, "graph_reference": "context/graph-receipt.json",
                                "policy_id": plan.get("policy_id")}
@@ -424,10 +493,13 @@ def do_run(args):
         state["reviews_ingested"] = [r for r in state.get("reviews_ingested", [])
                                       if not r.get("packet_sha256")]
     state.pop("attestation_verified", None)
+    write_json(run_dir / "state.json", state)
+    (run_dir / "report.json").unlink(missing_ok=True)
     notes = []
     for check_id in check_ids:
-        existing = state["steps"].get(check_id)
+        existing = previous.get(check_id)
         if existing and step_reusable(existing, ctx):
+            state["steps"][check_id] = existing
             notes.append(f"reused completed step {check_id}")
             continue
         tool_name, argv, parser = scanner_command(check_id, ctx)
@@ -474,7 +546,7 @@ def do_run(args):
             ai_jobs.append("openqodex")
     deepsec_cfg = providers.get("deepsec") or {}
     if deepsec_cfg.get("enabled"):
-        if args.authorize_deepsec and deepsec_cfg.get("command"):
+        if getattr(args, "authorize_deepsec", False) and deepsec_cfg.get("command"):
             ai_jobs.append("deepsec")
         else:
             note = "deepsec not run: requires operator command config and --authorize-deepsec"
@@ -482,8 +554,9 @@ def do_run(args):
             state["steps"]["review:deepsec"] = unavailable_step("review:deepsec", note, ctx)
     reusable_jobs = []
     for kind in ai_jobs:
-        existing = state["steps"].get(f"review:{kind}")
+        existing = previous.get(f"review:{kind}")
         if existing and step_reusable(existing, ctx):
+            state["steps"][f"review:{kind}"] = existing
             notes.append(f"reused completed step review:{kind}")
         else:
             reusable_jobs.append(kind)
@@ -504,6 +577,12 @@ def do_run(args):
     except ValueError as error:
         print(f"review: final workspace integrity check failed: {error}", file=sys.stderr)
         return 2
+    if strict:
+        require(strict_inputs(operator_config, repo, run_dir, source, root) == trusted_inputs, "operator inputs changed")
+    require(ctx["ruleset_sha256s"] == ruleset_sha256s(config, repo, source),
+            "rules changed during execution")
+    state["execution_manifest"] = store.execution_manifest(plan, state)
+    write_json(run_dir / "state.json", state)
     report, readiness = assemble(run_dir, args.registry)
     state["last_readiness"] = readiness
     write_json(run_dir / "state.json", state)

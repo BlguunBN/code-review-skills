@@ -15,6 +15,23 @@ Six roles exist. Keep them separate for strict enforcement.
 
 The verifier in `verify-report.py` stays independent from the runner in `review.py`. Self-review by the implementation agent is advisory only.
 
+## Strict execution inputs
+
+Use a trusted installation outside the candidate. Installed launchers ignore `REVIEWGATE_SCRIPTS`. A checkout accepts this development override only for non-strict commands.
+
+For `run --strict`, strict aliases and `pre-pr`, supply `--config` and a trusted `--config-sha256`. An external config under the operator's `REVIEWGATE_TRUSTED_CONFIG` directory may omit the pin. An empty JSON object selects defaults. For direct executable overrides, scanner rules and script paths, use absolute files outside both the repository and run directory. Keep them under that trusted directory or include their expected SHA-256 digests in the config. For example, replace the placeholder with the digest of the approved rules file before pinning this config.
+
+```json
+{
+  "semgrep": {"config": "/trusted/rules.yml"},
+  "input_sha256": {"/trusted/rules.yml": "<64 lowercase hex digits>"}
+}
+```
+
+The system Python and operator PATH remain trusted. Review interpreter options, dynamically loaded dependencies, nested configuration and tool defaults separately. The runner checks direct file inputs only. It cannot certify everything a command loads.
+
+Use a separate external run directory per concurrent job. Resume with the same policy and snapshot to rebuild the selected steps. Legacy or interrupted runs need a fresh execution before assembly. Automated checks and providers are selected again on each run. Manually ingested reviews have their own snapshot and reviewer checks. Individual JSON writes use atomic replacement. The manifest detects inconsistent local state and binds strict report evidence to execution inputs. A same-user writer can still replace state and artifacts together.
+
 ## What strict mode proves
 
 - The report binds to one exact Git snapshot and one trusted policy digest.

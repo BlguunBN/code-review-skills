@@ -52,13 +52,15 @@ pip install -e .
 reviewgate doctor
 reviewgate init
 reviewgate review --mode standard
-reviewgate pre-pr --strict
+reviewgate pre-pr --repo . --run-dir /trusted/run1 --profile /trusted/policy.json --policy-sha256 "$POLICY_SHA" --config /trusted/tools.json --config-sha256 "$CONFIG_SHA"
 reviewgate verify --run-dir .review-gate/run1
 ```
 
 Direct Python invocation stays available as a fallback. Add `--json` to any command for a stable machine envelope with verdict, missing checks, coverage gaps, and next actions. Stdout carries only the envelope. Diagnostics go to stderr.
 
 `doctor` never installs software. `init` writes a proposed config only when none exists. Mark a config trusted only after an operator reviews it. Keep the trusted policy outside candidate control for strict mode.
+
+`pre-pr` always runs in strict mode. Strict runs now require an explicit operator config. Pin its bytes or place it under an external `REVIEWGATE_TRUSTED_CONFIG` directory. See the [input and resume rules](docs/SECURITY-MODEL.md#strict-execution-inputs) before upgrading. A run without a pinned external attestation cannot return verified PASS.
 
 Troubleshooting starts with `reviewgate doctor`. Missing scanners produce explicit INCOMPLETE results instead of silent passes. See the [security model](docs/SECURITY-MODEL.md), [host compatibility](docs/AGENT-HOSTS.md), and [V4 migration notes](docs/MIGRATION-V3.1-V4.md).
 

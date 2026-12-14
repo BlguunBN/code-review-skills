@@ -325,6 +325,22 @@ class GateTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("no changed paths", result.stdout)
 
+    def test_scope_uses_captured_python_and_pinned_history(self):
+        self.write("plain.py", "import subprocess\n")
+        self.git("add", "plain.py")
+        self.write("plain.py", "x = 1\n")
+        self.assertEqual(self.plan("--scope", "staged")["risk"], "high")
+        self.assertEqual(self.plan("--scope", "working")["risk"], "standard")
+        self.git("commit", "-qm", "Sensitive candidate")
+        candidate = self.git("rev-parse", "HEAD").strip()
+        args = ("--scope", "committed", "--candidate", candidate, "--base", self.base)
+        plan = self.plan(*args)
+        self.assertEqual(plan["risk"], "high")
+        for i in range(4):
+            self.write("plain.py", f"x = {i}\n")
+            self.git("commit", "-qam", "Later change")
+        self.assertEqual(self.plan(*args), plan)
+
     def test_strict_requires_pinned_policy_bytes(self):
         self.write("README.md", "candidate\n")
         missing = self.run_gate("plan", "--strict")
