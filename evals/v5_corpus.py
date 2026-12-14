@@ -121,7 +121,8 @@ def _contains_symbol(source: bytes | None, symbol: str) -> bool:
     if source is None:
         return False
     text = source.decode("utf-8")
-    boundary = r"(?<![A-Za-z0-9_$])" + re.escape(symbol) + r"(?![A-Za-z0-9_$])"
+    name_chars = r"A-Za-z0-9_$@./-" if any(char in symbol for char in "@./-") else r"A-Za-z0-9_$"
+    boundary = rf"(?<![{name_chars}]){re.escape(symbol)}(?![{name_chars}])"
     return re.search(boundary, text) is not None
 
 

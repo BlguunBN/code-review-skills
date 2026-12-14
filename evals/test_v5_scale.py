@@ -308,6 +308,16 @@ class ScaleTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "cross-file witness must bind"):
             audit_set(cases)
 
+    def test_cross_file_qualified_symbol_rejects_prefix_collision(self):
+        cases = deepcopy(development_cases())
+        case = next(case for case in cases if case["family"] == "f34" and case["truth"] and case["truth"]["cross_file"])
+        symbol = case["witness"]["symbol"]
+        self.assertEqual(symbol, "@reviewgate/storage-sdk")
+        support = next(file for file in case["files"] if file["path"] == case["witness"]["support_path"])
+        support["before"] = support["before"].replace(symbol, symbol + "-extra")
+        with self.assertRaisesRegex(ValueError, "cross-file witness must bind"):
+            audit_set(cases)
+
     def test_rejects_cross_split_family_and_patch_overlap(self):
         dev = development_cases()
         sealed = sealed_stand_ins()
