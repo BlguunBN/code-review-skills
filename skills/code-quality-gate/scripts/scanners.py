@@ -24,6 +24,7 @@ from review_findings import (
     parse_openqodex, parse_osv, parse_semgrep, parse_zizmor, relpath, sha256_file, union_occurrences, write_json,
 )
 import execution_policy
+import receipts
 import worker
 import review_workspace as _workspace
 from runners import executable_prefix, run_process
@@ -168,7 +169,9 @@ def execute_scanner(check_id, tool_name, argv, parser, ctx):
             for a in argv]
     worker_policy = ctx.get("worker")
     worker_scratch = None
+    receipt_rec = None
     if worker_policy is not None:
+        job = None
         try:
             job = _worker_job(f"scan-{check_id}", argv, source, ctx, worker_policy, ctx["timeout"])
             worker_scratch = Path(job["scratch"])
@@ -176,6 +179,31 @@ def execute_scanner(check_id, tool_name, argv, parser, ctx):
         except (ValueError, OSError) as error:
             result = {"exit_code": None, "stdout": b"", "stderr": b"", "seconds": 0.0,
                       "error": str(error)}
+        if job is not None and not result["error"]:
+            plan_doc = ctx.get("plan") or {}
+            identity = {
+                "id": job["id"], "plan_id": plan_doc.get("plan_id"),
+                "snapshot_id": plan_doc.get("snapshot_id"),
+                "policy_id": plan_doc.get("policy_id"),
+                "tool": Path(argv[0]).name if argv else tool_name,
+                "tool_version": ctx["versions"].get(tool_name),
+                "image": worker_policy.get("image"),
+                "context_sha256": ctx.get("packet_sha256"),
+                "config_sha256": ctx.get("config_sha256"),
+                "authority": "test", "reviewer": check_id,
+            }
+            try:
+                finalized = receipts.finalize(ctx["run_dir"], identity, result)
+                receipt_rec = {"reference": f"raw/jobs/{job['id']}/receipt.json",
+                               "sha256": finalized["receipt_sha256"], "job_id": job["id"],
+                               "plan_id": identity["plan_id"],
+                               "snapshot_id": identity["snapshot_id"],
+                               "policy_id": identity["policy_id"], "tool": identity["tool"],
+                               "image": identity["image"],
+                               "context_sha256": identity["context_sha256"],
+                               "config_sha256": identity["config_sha256"]}
+            except (ValueError, OSError) as error:
+                result = dict(result, error=f"receipt finalization failed: {error}")
         if not result["error"] and worker_scratch is not None and (worker_scratch / "raw").is_dir():
             try:
                 _copyback_tree(worker_scratch / "raw", ctx["raw_dir"])
@@ -199,6 +227,8 @@ def execute_scanner(check_id, tool_name, argv, parser, ctx):
     if worker_policy is not None:
         step.data["execution_lane"] = "restricted-worker"
         step.data["worker_image"] = worker_policy.get("image")
+    if receipt_rec is not None:
+        step.data["receipt"] = receipt_rec
     step.data["exit_code"] = result["exit_code"]
     step.data["seconds"] = result["seconds"]
     log = ctx["raw_dir"] / f"{check_id}.log"

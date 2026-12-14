@@ -21,6 +21,7 @@ from review_findings import (
     parse_openqodex, parse_osv, parse_semgrep, parse_zizmor, relpath, sha256_file, union_occurrences, write_json,
 )
 import execution_policy
+import receipts
 import worker
 import review_workspace as _workspace
 from runners import executable_prefix, run_process
@@ -82,6 +83,7 @@ def _run_ai_review_inner(kind, ctx):
     step.data["scope_base"] = plan_snapshot["base"]
     step.data["scope_head"] = plan_snapshot["head"]
     worker_scratch = None
+    job = None
     if ctx.get("worker") is not None:
         from scanners import _worker_job
         try:
@@ -92,6 +94,37 @@ def _run_ai_review_inner(kind, ctx):
             return _job_error_step(kind, ctx, f"worker execution unavailable: {error}")
     else:
         result = run_process(argv, source, ctx["ai_timeout"], scratch=ctx.get("scratch_dir"))
+    if ctx.get("worker") is not None and job is not None and not result["error"]:
+        plan_doc = ctx.get("plan") or {}
+        identity = {
+            "id": job["id"],
+            "plan_id": plan_doc.get("plan_id"),
+            "snapshot_id": plan_doc.get("snapshot_id"),
+            "policy_id": plan_doc.get("policy_id"),
+            "tool": tool,
+            "tool_version": ctx["versions"].get(tool),
+            "image": ctx["worker"].get("image"),
+            "context_sha256": ctx.get("packet_sha256"),
+            "config_sha256": ctx.get("config_sha256"),
+            "authority": "test",
+            "reviewer": kind,
+        }
+        try:
+            finalized = receipts.finalize(ctx["run_dir"], identity, result)
+        except (ValueError, OSError) as error:
+            return _job_error_step(kind, ctx, f"receipt finalization failed: {error}")
+        step.data["receipt"] = {
+            "reference": f"raw/jobs/{job['id']}/receipt.json",
+            "sha256": finalized.get("receipt_sha256"),
+            "job_id": job["id"],
+            "plan_id": identity["plan_id"],
+            "snapshot_id": identity["snapshot_id"],
+            "policy_id": identity["policy_id"],
+            "tool": tool,
+            "image": identity["image"],
+            "context_sha256": identity["context_sha256"],
+            "config_sha256": identity["config_sha256"],
+        }
     step.data["exit_code"] = result["exit_code"]
     step.data["seconds"] = result["seconds"]
     log.write_bytes(result["stdout"] + b"\n--- stderr ---\n" + result["stderr"])

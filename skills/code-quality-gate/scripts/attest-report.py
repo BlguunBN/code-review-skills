@@ -30,6 +30,8 @@ spec.loader.exec_module(review)
 
 SEVERITY_RANK = review.SEVERITY_ORDER
 
+import receipts
+
 
 def fail(message):
     print(f"attest: {message}", file=sys.stderr)
@@ -133,8 +135,76 @@ def _main(argv=None):
     except (ValueError, OSError) as error:
         fail(str(error))
 
+    receipt_refs = set()
+    try:
+        state_doc = json.loads((run_dir / "state.json").read_text(encoding="utf-8"))
+    except (ValueError, OSError, UnicodeDecodeError) as error:
+        fail(f"state.json is not readable ({error})")
+    steps = state_doc.get("steps") if isinstance(state_doc, dict) else None
+    manifest_doc = state_doc.get("execution_manifest") if isinstance(state_doc, dict) else None
+    rec_by_reference = {}
+    step_id_by_reference = {}
+    if isinstance(steps, dict):
+        for step_id, step in steps.items():
+            if not isinstance(step, dict):
+                continue
+            data = step.get("data")
+            rec = step.get("receipt") or (data.get("receipt") if isinstance(data, dict) else None)
+            if not rec:
+                continue
+            if not isinstance(rec, dict):
+                fail("step receipt record is malformed")
+            reference = rec.get("reference")
+            rec_by_reference[reference] = rec
+            step_id_by_reference[reference] = step_id
+    bound = {}
+    if isinstance(manifest_doc, dict):
+        for entry_id, entry in manifest_doc.items():
+            if isinstance(entry, dict) and entry.get("receipt_sha256"):
+                bound[entry.get("receipt_reference")] = (entry_id, entry)
+    for reference in rec_by_reference:
+        if reference not in bound:
+            fail(f"step receipt record {reference} is not bound by the execution manifest")
+    for reference, (entry_id, entry) in bound.items():
+        rec = rec_by_reference.get(reference)
+        if rec is None:
+            fail(f"receipt-bound execution {entry_id} lacks a step receipt record")
+        job_id = rec.get("job_id")
+        if not job_id or reference != f"raw/jobs/{job_id}/receipt.json":
+            fail(f"step receipt reference is malformed: {reference}")
+        if rec.get("sha256") != entry.get("receipt_sha256"):
+            fail(f"receipt-bound execution {entry_id} record digest does not match the execution manifest")
+        try:
+            doc_bytes = confined_artifact(run_dir, reference).read_bytes()
+            doc = json.loads(doc_bytes.decode("utf-8"))
+        except (ValueError, OSError, UnicodeDecodeError) as error:
+            fail(f"receipt verification failed: {error}")
+        if hashlib.sha256(doc_bytes).hexdigest() != entry.get("receipt_sha256"):
+            fail(f"receipt-bound execution {entry_id} digest does not match the execution manifest")
+        expected = {"plan_id": plan["plan_id"], "snapshot_id": plan["snapshot_id"], "job_id": job_id}
+        for entry_key, doc_key in (("tool", "tool"), ("tool_version", "tool_version"),
+                                   ("config_sha256", "config_sha256"),
+                                   ("receipt_config_sha256", "config_sha256"),
+                                   ("receipt_policy_id", "policy_id"),
+                                   ("receipt_image", "image"),
+                                   ("receipt_context_sha256", "context_sha256")):
+            if entry.get(entry_key) is not None:
+                expected[doc_key] = entry[entry_key]
+        try:
+            receipts.verify_receipt(run_dir, doc, expected)
+        except (ValueError, OSError, KeyError, TypeError) as error:
+            fail(f"receipt verification failed: {error}")
+        receipt_refs.update((reference, entry_id, f"{entry.get('tool')}/{entry_id}",
+                             step_id_by_reference.get(reference)))
+        for artifact in doc.get("artifacts", []) if isinstance(doc, dict) else []:
+            if isinstance(artifact, dict) and artifact.get("reference"):
+                receipt_refs.add(artifact["reference"])
+    receipt_refs.discard(None)
+
     findings = {item["fingerprint"]: item for item in report.get("findings", [])}
     accepted = set(args.accept_unvalidated)
+    if accepted & receipt_refs:
+        fail("--accept-unvalidated does not apply to receipt-bound V5 executions")
     accept_state = set(args.accept_state)
     accept_occurrence = list(args.accept_occurrence_state)
     remaining_occurrence_accepts = list(accept_occurrence)

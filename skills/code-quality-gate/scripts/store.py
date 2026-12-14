@@ -133,6 +133,16 @@ def manifest_entry(step):
         "tool", "tool_version", "inputs_sha256", "executable_sha256", "implementation_sha256",
         "outcome", "exit_code", "artifacts", "coverage_paths", "coverage_records", "packet_sha256")}
     entry["findings_sha256"] = _findings_digest(step.get("findings") or [], step)
+    data = step.get("data")
+    receipt = step.get("receipt") or (data.get("receipt") if isinstance(data, dict) else None) or {}
+    if not isinstance(receipt, dict):
+        receipt = {}
+    entry["receipt_reference"] = receipt.get("reference")
+    entry["receipt_sha256"] = receipt.get("sha256")
+    entry["receipt_policy_id"] = receipt.get("policy_id")
+    entry["receipt_image"] = receipt.get("image")
+    entry["receipt_context_sha256"] = receipt.get("context_sha256")
+    entry["receipt_config_sha256"] = receipt.get("config_sha256")
     return entry
 
 
