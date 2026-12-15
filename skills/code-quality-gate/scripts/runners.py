@@ -850,6 +850,11 @@ def do_run(args):
         require(strict_inputs(operator_config, repo, run_dir, source, root) == trusted_inputs, "operator inputs changed")
     require(ctx["ruleset_sha256s"] == ruleset_sha256s(config, repo, source),
             "rules changed during execution")
+    _v5_eval = store.evaluate_v5(plan, state, run_dir)
+    if _v5_eval:
+        state["v5_evaluation"] = _v5_eval
+    else:
+        state.pop("v5_evaluation", None)
     state["execution_manifest"] = store.execution_manifest(plan, state)
     write_json(run_dir / "state.json", state)
     report, readiness = assemble(run_dir, args.registry)

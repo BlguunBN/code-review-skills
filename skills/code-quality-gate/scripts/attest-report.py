@@ -34,6 +34,7 @@ SEVERITY_RANK = review.SEVERITY_ORDER
 import db_evidence
 import receipts
 import routing
+import store
 
 
 def fail(message):
@@ -307,6 +308,30 @@ def _main(argv=None):
                     fail(f"reviewer {reviewer} is not in the trusted reviewer map")
                 if not execution or execution.get("tool") != trusted_reviewers[reviewer]:
                     fail(f"reviewer {reviewer} execution tool does not match the trusted reviewer map")
+            if entry.get("id") in routing.RESERVED_CHECKS:
+                _rid = entry.get("id")
+                try:
+                    if store.execution_manifest(plan, state_doc) != manifest_doc:
+                        fail(f"reserved check {_rid} execution manifest mismatch")
+                except SystemExit:
+                    raise
+                except Exception:
+                    fail(f"reserved check {_rid} execution manifest mismatch")
+                try:
+                    store.verify_context_packet(run_dir, state_doc, plan)
+                except SystemExit:
+                    raise
+                except Exception:
+                    fail(f"reserved check {_rid} context packet verification failed")
+                _expected = store.evaluate_v5(plan, state_doc, run_dir).get(_rid)
+                _exec = entry.get("execution")
+                if (not _expected or entry.get("status") != _expected.get("status")
+                        or _exec != _expected.get("execution")
+                        or not isinstance(_exec, dict)
+                        or not isinstance(_exec.get("reference"), str) or not _exec.get("reference")):
+                    fail(f"reserved check {_rid} attestation mismatch")
+                verified.append(_exec["reference"])
+                continue
             if not execution:
                 continue
             reference = execution["reference"]
@@ -341,7 +366,7 @@ def _main(argv=None):
                 else:
                     if tool_parser is None or (mapped and mapped != tool):
                         fail(f"{reference} maps to parser-backed tool {mapped or tool} but execution tool is {tool}")
-                    if review.version_compatible(tool, execution.get("tool_version")) is not True:
+                    if tool != "review-v5" and review.version_compatible(tool, execution.get("tool_version")) is not True:
                         fail(f"{reference} tool version {execution.get('tool_version')} is outside the supported range")
                     json_artifacts = [item for item in execution.get("artifacts", [])
                                       if item["reference"].endswith(".json")]

@@ -148,9 +148,25 @@ def manifest_entry(step):
     _expected = database.get("database_expected")
     entry["database_expected_sha256"] = (hashlib.sha256(json.dumps(_expected, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
                                          if isinstance(_expected, dict) else None)
-    _binding = step.get("v5_binding") or (data.get("v5_binding") if isinstance(data, dict) else None) or {}
+    _binding = (data.get("v5_binding") if isinstance(data, dict) else None) or step.get("v5_binding") or {}
     entry["v5_binding"] = ({k: _binding.get(k) for k in ("role", "model", "model_revision", "prompt_sha256", "approval_id", "provider", "session_id", "command_sha256")}
                            if isinstance(_binding, dict) and _binding else None)
+    _v5data = data if isinstance(data, dict) else step
+    def _resolved(key):
+        value = _v5data.get(key)
+        return value if value is not None else step.get(key)
+    _v5_payload = {"binding": _binding if isinstance(_binding, dict) else None,
+                   "challenges": _resolved("challenges"),
+                   "invariant_records": _resolved("invariant_records"),
+                   "receipts": _resolved("receipts"), "receipt": _resolved("receipt"),
+                   "context_delivery": _resolved("context_delivery"),
+         "findings": ([_f.get("fingerprint") if isinstance(_f, dict) else _f for _f in _resolved("findings")] if isinstance(_resolved("findings"), list) else _resolved("findings")), "outcome": _resolved("outcome"),
+         "packet_sha256": _resolved("packet_sha256")}
+    entry["v5_inputs_sha256"] = (hashlib.sha256(json.dumps(
+        _v5_payload, sort_keys=True, default=str).encode()).hexdigest()
+        if (isinstance(_binding, dict) and _binding) or any(
+            _v5_payload[key] is not None for key in
+            ("challenges", "invariant_records", "receipts", "receipt", "context_delivery", "findings", "outcome", "packet_sha256")) else None)
     return entry
 
 
@@ -172,6 +188,271 @@ def execution_manifest(plan, state):
         require(digest == step.get("executable_sha256"), f"executable changed for {key}")
         manifest[key] = manifest_entry(step)
     return manifest
+
+
+def _v5_data(step):
+    if not isinstance(step, dict):
+        return {}
+    data = step.get("data")
+    return data if isinstance(data, dict) else step
+
+
+def _v5_binding(step):
+    data = _v5_data(step)
+    binding = data.get("v5_binding") or (step.get("v5_binding") if isinstance(step, dict) else None) or {}
+    return binding if isinstance(binding, dict) else {}
+
+
+def _v5_findings(step):
+    data = _v5_data(step)
+    found = data.get("findings")
+    if not isinstance(found, list):
+        found = step.get("findings") if isinstance(step, dict) else None
+    return found if isinstance(found, list) else []
+
+
+def _v5_record(check_id, status, reason, finding_refs=None):
+    return {"check_id": check_id, "status": status, "verified": status == "PASS",
+            "reason": reason, "finding_refs": finding_refs or []}
+
+
+def evaluate_v5(plan, state, root) -> dict:
+    """Rebuild reserved V5 check records from protected plan/state (V5 D4).
+
+    Never raises and never lowers the pinned floor: missing or invalid
+    evidence yields INCOMPLETE (verified False); proven violations FAIL.
+    Legacy plans without reserved checks produce no records.
+    """
+    if not isinstance(plan, dict) or not isinstance(state, dict):
+        return {}
+    try:
+        import routing
+        reserved_ids = routing.RESERVED_CHECKS
+    except Exception:  # noqa: BLE001 - evaluation must never raise
+        return {}
+    required = plan.get("required_checks")
+    if not isinstance(required, list):
+        return {}
+    wanted = [c for c in required if isinstance(c, str) and c in reserved_ids]
+    if not wanted:
+        return {}
+
+    steps_doc = state.get("steps") if isinstance(state.get("steps"), dict) else {}
+    step_list = [s for s in steps_doc.values() if isinstance(s, dict)]
+    primary = None
+    challenger = None
+    for step in step_list:
+        role = _v5_binding(step).get("role")
+        if role == "primary" and primary is None:
+            primary = step
+        elif role == "challenger" and challenger is None:
+            challenger = step
+
+    def _text(value):
+        return value.strip() if isinstance(value, str) and value.strip() else None
+
+    def _context():
+        ctx = state.get("v5_context") if isinstance(state.get("v5_context"), dict) else {}
+        ctx_sha = _text(ctx.get("sha256"))
+        delivered = primary is not None and _v5_data(primary).get("context_delivery") == "delivered" and bool(_v5_binding(primary)) and (not _text(_v5_data(primary).get("packet_sha256")) or _text(_v5_data(primary).get("packet_sha256")) == ctx_sha)
+        if _text(ctx.get("sha256")) and delivered:
+            return _v5_record("v5-context", "PASS", "packet matched and explicitly delivered")
+        return _v5_record("v5-context", "INCOMPLETE", "missing or stale context packet delivery")
+
+    def _challenge():
+        import challenge as _challenge_mod
+        import review_findings as _findings
+        inventory = []
+        for step in step_list:
+            inventory.extend(_v5_findings(step))
+        ingested = state.get("reviews_ingested")
+        if isinstance(ingested, list):
+            for entry in ingested:
+                if isinstance(entry, dict) and isinstance(entry.get("findings"), list):
+                    inventory.extend(entry["findings"])
+        material = [f for f in inventory if isinstance(f, dict) and _findings.is_material(f)]
+        refs = [f.get("fingerprint") for f in material if isinstance(f.get("fingerprint"), str)]
+        if primary is None:
+            return _v5_record("v5-challenge", "INCOMPLETE", "no primary review inventory", refs)
+        _pdata = _v5_data(primary)
+        _poutcome = _pdata.get("outcome") or (primary.get("outcome") if isinstance(primary, dict) else None)
+        if _poutcome not in ("passed", "findings"):
+            return _v5_record("v5-challenge", "INCOMPLETE", "primary review inventory incomplete", refs)
+        if not material:
+            return _v5_record("v5-challenge", "PASS", "completed inventory; no material findings", refs)
+        challenges = {}
+        if challenger is not None:
+            cdata = _v5_data(challenger)
+            raw = cdata.get("challenges")
+            if not isinstance(raw, list):
+                raw = challenger.get("challenges") if isinstance(challenger.get("challenges"), list) else []
+            for rec in raw:
+                if isinstance(rec, dict) and isinstance(rec.get("fingerprint"), str):
+                    challenges[rec["fingerprint"]] = rec
+        binding = _v5_binding(challenger) if challenger is not None else {}
+        requirement = {"distinct_model": "v5-distinct-model" in wanted,
+                       "snapshot_id": plan.get("snapshot_id"),
+                       "canonical_models": plan.get("canonical_models")}
+        saw_unresolved = False
+        for finding in material:
+            rec = challenges.get(finding.get("fingerprint"))
+            if not isinstance(rec, dict):
+                saw_unresolved = True
+                continue
+            merged = dict(rec)
+            merged.setdefault("session_id", binding.get("session_id"))
+            merged.setdefault("model", binding.get("model"))
+            merged.setdefault("reviewer", binding.get("reviewer"))
+            merged.setdefault("fingerprint", finding.get("fingerprint"))
+            merged.setdefault("snapshot_id", finding.get("snapshot_id") or plan.get("snapshot_id"))
+            _effective = dict(finding)
+            _pb = _v5_binding(primary)
+            if _pb.get("session_id"):
+                _effective["session_id"] = _pb.get("session_id")
+            if _pb.get("model"):
+                _effective["model"] = _pb.get("model")
+            _effective["snapshot_id"] = plan.get("snapshot_id") or _effective.get("snapshot_id")
+            decision = _challenge_mod.decide(_effective, merged, requirement)
+            if decision == "disputed":
+                return _v5_record("v5-challenge", "FAIL", "material finding disputed by challenger", refs)
+            if decision != "supported":
+                saw_unresolved = True
+        if saw_unresolved:
+            return _v5_record("v5-challenge", "INCOMPLETE", "material findings lack supported challenge", refs)
+        return _v5_record("v5-challenge", "PASS", "all material findings supported by challenger", refs)
+
+    def _invariant():
+        import challenge as _challenge_mod
+        surfaces = plan.get("surfaces") if isinstance(plan.get("surfaces"), list) else []
+        applicable = sorted({s for s in surfaces if s in ("authorization", "tenant", "database")})
+        if not applicable:
+            return _v5_record("v5-invariant", "PASS", "no applicable high-risk surfaces")
+        records = []
+        for step in step_list:
+            data = _v5_data(step)
+            raw = data.get("invariant_records")
+            if not isinstance(raw, list):
+                raw = step.get("invariant_records") if isinstance(step.get("invariant_records"), list) else []
+            records.extend(r for r in raw if isinstance(r, dict))
+        receipts = {}
+        for _step in step_list:
+            _sdata = _v5_data(_step)
+            _sreceipts = _sdata.get("receipts") if _sdata.get("receipts") is not None else _step.get("receipts") if isinstance(_sdata, dict) else None
+            if isinstance(_sreceipts, dict):
+                receipts.update(_sreceipts)
+            _sreceipt = _sdata.get("receipt") if _sdata.get("receipt") is not None else _step.get("receipt") if isinstance(_sdata, dict) else None
+            if isinstance(_sreceipt, dict):
+                receipts.setdefault(_sreceipt.get("assertion") or _step.get("id") or "receipt", _sreceipt)
+
+        def _record_surfaces(rec):
+            names = set()
+            for key in ("surfaces",):
+                values = rec.get(key)
+                if isinstance(values, list):
+                    names.update(v.strip() for v in values if isinstance(v, str) and v.strip())
+            for key in ("boundary", "surface"):
+                value = rec.get(key)
+                if isinstance(value, str) and value.strip():
+                    names.add(value.strip())
+            return names
+
+        _plan_paths = plan.get("paths") if isinstance(plan.get("paths"), list) else []
+        _plan_snap = plan.get("snapshot_id") if isinstance(plan.get("snapshot_id"), str) else None
+        dynamic = [r for r in records if _challenge_mod.invariant_level(r, receipts) == "dynamic"
+                   and (not _plan_paths or r.get("path") in _plan_paths)
+                   and (not _plan_snap or not r.get("snapshot_id") or r.get("snapshot_id") == _plan_snap)]
+        for rec in dynamic:
+            decision = rec.get("authorization_decision")
+            if isinstance(decision, str) and decision.strip().lower() in ("denied", "deny", "rejected"):
+                return _v5_record("v5-invariant", "FAIL", "invariant record proves authorization denied")
+        covered = set()
+        for rec in dynamic:
+            covered.update(_record_surfaces(rec))
+        missing = [s for s in applicable if s not in covered]
+        if missing:
+            return _v5_record("v5-invariant", "INCOMPLETE",
+                              f"no dynamic invariant evidence for: {', '.join(missing)}")
+        return _v5_record("v5-invariant", "PASS", "dynamic invariant evidence for all applicable surfaces")
+
+    def _graph():
+        ctx = state.get("v5_context") if isinstance(state.get("v5_context"), dict) else {}
+        status = ctx.get("status")
+        if isinstance(status, str) and status.strip().lower() == "complete":
+            return _v5_record("v5-graph", "PASS", "graph coverage qualified")
+        return _v5_record("v5-graph", "INCOMPLETE", "graph coverage missing or unqualified")
+
+    def _distinct():
+        import challenge as _challenge_mod
+        if primary is None or challenger is None:
+            return _v5_record("v5-distinct-model", "INCOMPLETE", "primary/challenger identity missing")
+        requirement = {"canonical_models": plan.get("canonical_models")}
+        first = _challenge_mod._canonical_model(_v5_binding(primary).get("model"), requirement)
+        second = _challenge_mod._canonical_model(_v5_binding(challenger).get("model"), requirement)
+        first = first.strip().lower() if isinstance(first, str) else first
+        second = second.strip().lower() if isinstance(second, str) else second
+        _psess = _text(_v5_binding(primary).get("session_id"))
+        _csess = _text(_v5_binding(challenger).get("session_id"))
+        if first and second and first != second and _psess and _csess and _psess != _csess:
+            return _v5_record("v5-distinct-model", "PASS", "primary and challenger models distinct")
+        return _v5_record("v5-distinct-model", "INCOMPLETE", "primary and challenger models not distinct")
+
+    builders = {"v5-context": _context, "v5-challenge": _challenge, "v5-invariant": _invariant,
+                "v5-graph": _graph, "v5-distinct-model": _distinct}
+    def _execution_for(check_id, record):
+        status = record.get("status")
+        refs = record.get("finding_refs") or []
+        if status == "PASS":
+            outcome, exit_code = ("findings", 0) if refs else ("passed", 0)
+        elif status == "FAIL":
+            outcome, exit_code = ("findings", 1) if refs else ("failed", 1)
+        else:
+            outcome, exit_code = "error", None
+        artifacts = []
+        seen_refs = set()
+        for step in (primary, challenger):
+            if not isinstance(step, dict):
+                continue
+            _sdata = _v5_data(step)
+            for artifact in (_sdata.get("artifacts") if _sdata.get("artifacts") is not None else step.get("artifacts")) or []:
+                if not isinstance(artifact, dict):
+                    continue
+                ref = artifact.get("reference")
+                if isinstance(ref, str) and ref and ref not in seen_refs and isinstance(artifact.get("sha256"), str):
+                    seen_refs.add(ref)
+                    artifacts.append({"reference": ref, "sha256": artifact["sha256"]})
+        if not artifacts:
+            try:
+                _ctx = state.get("v5_context") if isinstance(state, dict) else None
+                if (isinstance(_ctx, dict) and isinstance(_ctx.get("reference"), str) and _ctx.get("reference")
+                        and isinstance(_ctx.get("sha256"), str) and _ctx.get("sha256")):
+                    artifacts = [{"reference": _ctx["reference"], "sha256": _ctx["sha256"]}]
+                else:
+                    state_path = Path(root) / "state.json"
+                    if state_path.is_file():
+                        artifacts = [{"reference": "state.json", "sha256": sha256_file(state_path)}]
+            except Exception:  # noqa: BLE001 - fallback artifact is best-effort
+                artifacts = []
+        model = _text(_v5_binding(primary).get("model")) if primary is not None else None
+        return {"reference": f"{check_id}/run-1", "tool": "review-v5",
+                "tool_version": model or "review-v5", "outcome": outcome,
+                "exit_code": exit_code, "artifacts": artifacts}
+
+    results = {}
+    for check_id in wanted:
+        try:
+            record = builders[check_id]()
+        except Exception as error:  # noqa: BLE001 - evaluation must never raise
+            record = _v5_record(check_id, "INCOMPLETE", f"evaluation error: {error}")
+        try:
+            record["execution"] = _execution_for(check_id, record)
+        except Exception:  # noqa: BLE001 - execution shape is best-effort
+            record["execution"] = {"reference": f"{check_id}/run-1", "tool": "review-v5",
+                                    "tool_version": "review-v5",
+                                    "outcome": "error" if record.get("status") != "PASS" else "passed",
+                                    "exit_code": 0 if record.get("status") == "PASS" else (1 if record.get("status") == "FAIL" else None),
+                                    "artifacts": []}
+        results[check_id] = record
+    return results
 
 
 def assemble(run_dir, registry_path=None):
@@ -214,6 +495,16 @@ def assemble(run_dir, registry_path=None):
                        "evidence": step.get("status_note") or f"{step['tool']} run reference {check_id}/run-1",
                        "finding_refs": [] if step["outcome"] == "error" else sorted(f["fingerprint"] for f in step["findings"]),
                        "execution": execution_record(step)})
+    _evaluation = evaluate_v5(plan, state, run_dir)
+    if _evaluation:
+        checks = [entry for entry in checks if entry.get("id") not in _evaluation]
+    for _check_id, _record in _evaluation.items():
+        _status = _record.get("status") or "INCOMPLETE"
+        checks.append({"id": _check_id, "snapshot_id": plan["snapshot_id"],
+                       "status": _status,
+                       "evidence": _record.get("reason") or "reserved check evaluated",
+                       "finding_refs": [] if _status == "INCOMPLETE" else sorted({fp for fp in (_record.get("finding_refs") or []) if isinstance(fp, str) and fp in merged}),
+                       "execution": _record.get("execution")})
     reviews = [{"reviewer": "host", "role": "primary", "snapshot_id": plan["snapshot_id"], "status": "INCOMPLETE",
                 "evidence": "host review pending; run handoff and ingest-review", "finding_refs": [], "coverage": []}]
     for key, step in state["steps"].items():
