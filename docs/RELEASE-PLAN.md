@@ -64,3 +64,43 @@ Comparisons A to H have never run. Architecture alone proves nothing.
 
 R2 and R3 installs first (long poles), then R4 wheel, R5 hosts, R6 deterministic subset,
 R7 changelog, independent review of the full diff, local commit. R1 waits for approval.
+
+## V5 release evaluation (offline)
+
+V5 (D1-D6) is opt-in only: routing, adapters, challenge, strict attestation,
+history indexing, and release evaluation stay disabled unless an operator
+explicitly pins them in configuration. Nothing in V5 auto-enables from
+candidate files. Migration is additive (new reserved check ids, adapter
+roles, history database); rollback is a fresh run without the V5 opt-in —
+do not rewrite finalized reports.
+
+Release claims come from `python evals/v5_release.py`: `--fixture` emits a
+60-row A3 dry-run ledger (20 cases x plain/context/full) with every live
+claim false; `--trial PATH` reads an evidence JSON whose `trial_dir` points
+at a frozen A5 trial directory (`trial.json`, `key.json`, `ledger.json`,
+`labels.json`) and re-scores it through the A5 scorer, rejecting fixture
+rows and incomplete or mismatched matrices with exit 2; `--live POLICY`
+only validates a frozen assignment plus candidate root and approval flag
+with unique JSON keys and no unknown fields — it mounts no benchmark keys
+and makes no provider calls in CI. The eight design thresholds (critical
+recall 85%, high recall 80%, precision 85%, duplicate share at most 10%,
+localization 90%, cross-file recall 70%, clean false blocks at most 5%,
+completion 95%) use the A5 summary metric names and are targets, not
+measured results. `preview_ready`, `hostile_ready`, `context_claim`, and
+`quality_claim` stay independent booleans; fixture success alone never
+sets them. `preview_ready` requires complete preview status and a 64-hex
+packet digest. `hostile_ready` requires fresh qualifications for every
+required backend/language pair, a structured qualified graph covering the
+required languages, and available controls. `context_claim` and
+`quality_claim` require sealed-only results, all eight finite metrics in
+range, the paired contrast (`claim_allowed`, positive effect, 95% interval
+lower bound above zero, no precision regression), fresh required
+qualifications, budget parity across arms, and an explicit distinct-model
+profile satisfied by the trial when required; `quality_claim` additionally
+requires the structured graph. `context_claim` uses the context-arm summary
+and context-versus-plain contrast; `quality_claim` uses the full-arm summary
+and full-versus-plain contrast. Missing or stale qualifications, missing
+metrics, incomplete preview evidence, and uncovered graph languages are
+reported as missing reasons, never upgraded to claims. Benchmark
+provenance stays operator-only (sealed scorer, private trial/labels/key);
+no commercial claims and no online work belong in the release job.

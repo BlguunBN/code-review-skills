@@ -24,5 +24,6 @@ jobs:
         with:
           python-version: '3.11'
       - run: python -m unittest discover -s evals -v
+      - run: python evals/v5_release.py --fixture
       - run: python -m pip wheel --no-deps --wheel-dir dist .
       - run: python -c "import pathlib, subprocess, sys; subprocess.check_call([sys.executable, 'evals/smoke_wheel.py', str(next(pathlib.Path('dist').glob('*.whl')))])"

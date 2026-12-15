@@ -71,3 +71,26 @@ Completion is completed rows divided by assigned rows. Severity and cross-file r
 Each contrast resamples whole sealed families with replacement 10,000 times using the supplied seed. The 95% percentile interval uses sorted bootstrap values at indices 249 and 9749. A contrast is allowed only with at least ten sealed families, all required strata, exact case/arm coverage, resolved labels, comparable pairs, a positive primary effect, an interval lower bound above zero, and no precision regression. Design point targets are reported separately: critical recall 85%, high recall 80%, precision 85%, localization 90%, cross-file recall 70%, clean false blocks at most 5%, completion 95%, and duplicate share at most 10%. Ten holdout controls cannot establish a population false-block rate below 5%. Do not tune prompts, thresholds, or routing against sealed results.
 
 This scorer implementation is not itself a measured detection result. Publish actual trial counts, denominators, intervals, missing usage, and limitations before making a quality or competitive claim.
+
+### V5 release evaluation (offline dry run)
+
+`python evals/v5_release.py --fixture` emits the synthetic A3 60-row
+ledger (20 cases x plain/context/full arms on identical snapshots) and
+the independent `preview_ready`, `hostile_ready`, `context_claim`, and
+`quality_claim` booleans from `release_status`. `--trial PATH` consumes an
+evidence JSON with `trial_dir` naming a frozen A5 trial directory and
+derives sealed counts, summaries, and both paired contrasts by re-running
+the A5 scorer; fixture rows and incomplete matrices are rejected. A
+fixture pass is never evidence: all live claims stay false until
+sealed-only results, all eight A5 metric targets are present and met,
+required per-backend/per-language qualifications are fresh, a structured
+qualified graph covers the required languages, budget parity holds across
+arms, the distinct-model profile is satisfied, and each paired contrast
+has a positive effect with a 95% family-clustered interval lower bound
+above zero and no precision regression. `preview_ready` requires a
+complete preview status and 64-hex packet digest and stays independent of
+`context_claim` and `quality_claim`; `context_claim` requires the context
+arm summary and contrast but not the graph, while `quality_claim` also
+requires the qualified graph and full arm summary/contrast. The eight
+design point targets are reported as thresholds; meeting a threshold in a
+fixture dry run is not a measured result.

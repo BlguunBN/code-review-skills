@@ -72,7 +72,7 @@ Before opening a normal pull request, invoke the code-quality-gate skill and run
 
 ## Verify and evaluate
 
-Run `python -m unittest discover -s evals -v` for the regression tests. The [GitHub Actions workflow](.github/workflows/regressions.yml) runs the same suite on Python 3.11 on Windows and Ubuntu. See the [benchmark](evals/benchmark.md) for the multi-file Git cases, scoring, measured token use, and timing.
+Run `python -m unittest discover -s evals -v` for the regression tests. The [GitHub Actions workflow](.github/workflows/regressions.yml) runs the same suite on Python 3.11 on Windows and Ubuntu. See the [benchmark](evals/benchmark.md) for the multi-file Git cases, scoring, measured token use, and timing. The V5 release dry run (`python evals/v5_release.py --fixture`) emits a 60-row fixture ledger with every live claim false; fixture output is not a measured result.
 
 ## Attribution
 
