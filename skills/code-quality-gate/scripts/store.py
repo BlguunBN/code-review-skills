@@ -148,6 +148,9 @@ def manifest_entry(step):
     _expected = database.get("database_expected")
     entry["database_expected_sha256"] = (hashlib.sha256(json.dumps(_expected, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
                                          if isinstance(_expected, dict) else None)
+    _binding = step.get("v5_binding") or (data.get("v5_binding") if isinstance(data, dict) else None) or {}
+    entry["v5_binding"] = ({k: _binding.get(k) for k in ("role", "model", "model_revision", "prompt_sha256", "approval_id", "provider", "session_id", "command_sha256")}
+                           if isinstance(_binding, dict) and _binding else None)
     return entry
 
 

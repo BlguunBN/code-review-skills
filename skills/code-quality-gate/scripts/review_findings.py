@@ -336,6 +336,11 @@ def parse_deepsec(data, repo):
     return generic_findings(data, repo, "deepsec")
 
 
+def parse_v5(data, repo):
+    found, _partial = generic_parse(data, repo, "review-v5", strict=False)
+    return found
+
+
 def _add_coverage_value(values, value, repo):
     if isinstance(value, str) and value:
         values.add(relpath(value, repo))
@@ -447,4 +452,4 @@ def extract_coverage_records(data, repo):
 
 
 PARSERS = {"gitleaks": parse_gitleaks, "osv-scanner": parse_osv, "semgrep": parse_semgrep,
-           "zizmor": parse_zizmor, "openqodex": parse_openqodex, "deepsec": parse_deepsec}
+           "zizmor": parse_zizmor, "openqodex": parse_openqodex, "deepsec": parse_deepsec, "review-v5": parse_v5}

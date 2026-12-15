@@ -36,6 +36,143 @@ def _job_error_step(kind, ctx, message):
     return store_step(step, ctx["run_dir"], [log])
 
 
+def _v5_error_step(job, ctx, message, binding=None):
+    role = job.get("role") if isinstance(job, dict) and isinstance(job.get("role"), str) and job.get("role") else "v5"
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", role):
+        role = "v5"
+    model = job.get("model") if isinstance(job, dict) else None
+    step = Step(f"review:{role}", "review-v5", model)
+    job_ctx = dict(ctx)
+    job_ctx["v5_binding"] = binding or {"role": role, "model": model}
+    job_ctx["versions"] = {**(ctx.get("versions") or {}), "review-v5": model}
+    bind_step(step, executable_prefix("review-v5", job_ctx.get("config") or {}), job_ctx)
+    step.data["status_note"] = message
+    step.data["context_delivery"] = "not-delivered"
+    step.data["outcome"] = "error"
+    log = ctx["raw_dir"] / f"{role}.log"
+    log.write_text(message + "\n", encoding="utf-8")
+    return store_step(step, ctx["run_dir"], [log])
+
+
+def run_v5_review(job, ctx, transport, packet):
+    import model_adapter
+    role = job.get("role") if isinstance(job, dict) and isinstance(job.get("role"), str) and job.get("role") else "v5"
+    try:
+        raw_request = model_adapter.request(job, packet)
+    except ValueError as error:
+        return _v5_error_step(job, ctx, f"adapter denied: {error}")
+    job_source = None
+    try:
+        job_source = disposable_copy(ctx, f"review-v5-{role}")
+        _workspace.verify_workspace(ctx["repo"], ctx["plan"], job_source)
+        step_data = _run_v5_review_inner(job, ctx, transport, packet, raw_request, job_source)
+        _workspace.verify_workspace(ctx["repo"], ctx["plan"], job_source)
+        return step_data
+    except (ValueError, OSError, OverflowError) as error:
+        return _v5_error_step(job, ctx, f"job workspace integrity check failed: {error}")
+    finally:
+        if job_source is not None:
+            discard_copy(ctx, job_source)
+
+
+def _run_v5_review_inner(job, ctx, transport, packet, raw_request, job_source):
+    import model_adapter
+    role = job["role"]
+    raw = ctx["raw_dir"] / f"{role}.json"
+    log = ctx["raw_dir"] / f"{role}.log"
+    raw.unlink(missing_ok=True)
+    _command = job.get("command") if isinstance(job.get("command"), list) else []
+    binding = {"role": role, "model": job.get("model"), "model_revision": job.get("model_revision") or job.get("model"),
+               "prompt_sha256": hashlib.sha256(raw_request).hexdigest(),
+               "approval_id": job.get("approval_id") or job.get("destination") or "",
+               "command_sha256": hashlib.sha256(json.dumps(_command, sort_keys=True, separators=(",", ":")).encode()).hexdigest() if _command else ""}
+    job_ctx = dict(ctx)
+    job_ctx["source"] = job_source
+    job_ctx["canonical"] = False
+    job_ctx["v5_binding"] = dict(binding)
+    job_ctx["versions"] = {**(ctx.get("versions") or {}), "review-v5": job.get("model")}
+    step = Step(f"review:{role}", "review-v5", job.get("model"))
+    bind_step(step, executable_prefix("review-v5", job_ctx.get("config") or {}), job_ctx)
+    started = time.monotonic()
+    try:
+        result = model_adapter.invoke(job, packet, transport)
+    except (ValueError, OverflowError) as error:
+        step.data["status_note"] = f"adapter error: {error}"
+        step.data["context_delivery"] = "not-delivered"
+        step.data["outcome"] = "error"
+        step.data["seconds"] = round(time.monotonic() - started, 3)
+        log.write_text(step.data["status_note"] + "\n", encoding="utf-8")
+        return store_step(step, ctx["run_dir"], [log])
+    step.data["seconds"] = round(time.monotonic() - started, 3)
+    step.data["context_delivery"] = "delivered"
+    binding["provider"] = result.get("provider")
+    binding["session_id"] = result.get("session_id")
+    if isinstance(result.get("model"), str) and result["model"]:
+        binding["model"] = result["model"]
+    job_ctx["v5_binding"] = dict(binding)
+    job_ctx["versions"] = {**(ctx.get("versions") or {}), "review-v5": binding["model"]}
+    step.data["tool_version"] = binding["model"] or "unknown"
+    bind_step(step, executable_prefix("review-v5", job_ctx.get("config") or {}), job_ctx)
+    log.write_text(json.dumps({"provider": result.get("provider"), "model": result.get("model"),
+                                "session_id": result.get("session_id"), "attempts": result.get("attempts"),
+                                "status": result.get("status")}, sort_keys=True) + "\n", encoding="utf-8")
+    payload = result.get("raw") if isinstance(result.get("raw"), dict) else {}
+    write_json(raw, payload)
+    if result.get("status") in ("error", "unavailable"):
+        step.data["status_note"] = f"adapter {result.get('status')}: {result.get('error') or 'transport unavailable'}"
+        step.data["outcome"] = "error"
+        step.data["exit_code"] = 1
+        return store_step(step, ctx["run_dir"], [log, raw])
+    try:
+        findings, partial_output = generic_parse(payload, job_source, "review-v5", strict=False)
+        if partial_output:
+            require(bool(findings), "review-v5 reported partial output with no findings")
+    except ValueError as error:
+        step.data["status_note"] = f"review-v5 output failed schema validation: {error}"
+        step.data["outcome"] = "error"
+        step.data["exit_code"] = 1
+        return store_step(step, ctx["run_dir"], [log, raw])
+    partial = bool(result.get("partial") or partial_output)
+    plan_paths = ctx["plan"].get("paths") or []
+    coverage = sorted(set(result.get("coverage_paths") or []) & set(plan_paths))
+    step.data["coverage_paths"] = [] if partial else coverage
+    step.data["coverage_records"] = []
+    snap = ctx["plan"].get("snapshot") or {}
+    for key in ("base", "base_ref"):
+        if key in payload and payload.get(key) is not None and (not isinstance(payload.get(key), str) or (snap.get("base") and payload[key] != snap["base"])):
+            step.data["status_note"] = "review-v5 output scope base does not match the trusted plan"
+            step.data["coverage_paths"] = []
+            step.data["findings"] = []
+            step.data["raw_count"] = len(findings)
+            step.data["outcome"] = "error"
+            step.data["exit_code"] = 1
+            return store_step(step, ctx["run_dir"], [log, raw])
+    for key in ("head", "head_ref"):
+        if key in payload and payload.get(key) is not None and (not isinstance(payload.get(key), str) or (snap.get("head") and payload[key] != snap["head"])):
+            step.data["status_note"] = "review-v5 output scope head does not match the trusted plan"
+            step.data["coverage_paths"] = []
+            step.data["findings"] = []
+            step.data["raw_count"] = len(findings)
+            step.data["outcome"] = "error"
+            step.data["exit_code"] = 1
+            return store_step(step, ctx["run_dir"], [log, raw])
+    step.data["raw_count"] = len(findings)
+    step.data["findings"] = dedupe(findings)
+    step.data["merged"] = len(findings) - len(step.data["findings"])
+    step.data["exit_code"] = 0 if result.get("status") == "passed" else 1
+    if partial:
+        step.data["partial"] = True
+        step.data["status_note"] = "review-v5 output was partial; findings preserved without coverage credit"
+        step.data["outcome"] = "findings"
+    elif findings:
+        step.data["outcome"] = "findings"
+    elif result.get("status") == "passed":
+        step.data["outcome"] = "passed"
+    else:
+        step.data["outcome"] = "failed"
+    return store_step(step, ctx["run_dir"], [log, raw])
+
+
 def run_ai_review(kind, ctx):
     policy, applies = execution_policy.context_policy(ctx)
     if applies and not execution_policy.authorize(policy, "investigate"):

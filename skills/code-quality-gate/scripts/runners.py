@@ -69,6 +69,7 @@ def runtime_names():
         "receipts.py",
         "db_evidence.py",
         "routing.py",
+        "model_adapter.py",
         "verify-report.py",
         "store.py",
         "runners.py",
@@ -471,7 +472,7 @@ def strict_inputs(config, repo, run_dir, source, root):
 
 def do_run(args):
     from scanners import Step, discard_copy, disposable_copy, execute_scanner, scanner_command, step_reusable, store_step, unavailable_step
-    from providers import _job_error_step, run_ai_review
+    from providers import _job_error_step, run_ai_review, run_v5_review
     run_dir = Path(args.run_dir).resolve()
     config_path = getattr(args, "config", None)
     repo_candidate = Path(args.repo).resolve()
@@ -672,6 +673,114 @@ def do_run(args):
             note = "deepsec not run: requires operator command config and --authorize-deepsec"
             notes.append(note)
             state["steps"]["review:deepsec"] = unavailable_step("review:deepsec", note, ctx)
+    v5_jobs = []
+    _v5_cfg = config.get("v5") if isinstance(config.get("v5"), dict) else {}
+    _adapters_allowed = (v5_settings is not None and config_source == "explicit"
+                         and v5_settings.get("execution") != "restricted")
+    if _v5_cfg.get("adapters") and not _adapters_allowed:
+        notes.append("v5 adapters skipped: requires v5 enabled with explicit operator config and non-restricted execution")
+    _adapter_cfgs = (_v5_cfg.get("adapters") or []) if _adapters_allowed else []
+    if _adapter_cfgs:
+        import hashlib as _hashlib
+        import json as _json
+        import re as _re
+        import model_adapter as _model_adapter
+        _packet_obj = None
+        _packet_path = run_dir / "context" / "packet.json"
+        if _packet_path.is_file():
+            try:
+                _packet_obj = _json.loads(_packet_path.read_text(encoding="utf-8"))
+            except (ValueError, OSError):
+                _packet_obj = None
+        if isinstance(_packet_obj, dict) and ctx.get("packet_sha256"):
+            _sha = _hashlib.sha256(_model_adapter._canonical(_packet_obj)).hexdigest()
+            if _sha != ctx["packet_sha256"]:
+                notes.append("v5 adapter packet sha mismatch; using synthetic packet")
+                _packet_obj = None
+        elif isinstance(_packet_obj, dict):
+            notes.append("v5 adapter packet unverified (no pinned packet sha); using synthetic packet")
+            _packet_obj = None
+        if not isinstance(_packet_obj, dict):
+            _packet_obj = {"version": 1, "plan_id": plan.get("plan_id"), "snapshot_id": plan.get("snapshot_id"),
+                           "mode": plan.get("mode"), "signals": sorted(plan.get("surfaces") or []),
+                           "graph_status": "unavailable", "graph_version": None,
+                           "inventory_sha256": plan.get("snapshot_id"), "anchors": [], "edges": [],
+                           "excerpts": [], "omissions": ["no explicit context packet"]}
+        if not isinstance(_adapter_cfgs, list):
+            notes.append("v5 adapters config must be a list; skipped")
+            _adapter_cfgs = []
+        _seen_roles = set()
+        for _entry in _adapter_cfgs:
+            if not isinstance(_entry, dict):
+                notes.append("v5 adapter entry must be an object; skipped")
+                continue
+            _role = _entry.get("role")
+            _kind = _entry.get("kind")
+            _model = _entry.get("model")
+            _command = _entry.get("command")
+            if not isinstance(_role, str) or not _re.fullmatch(r"[a-z0-9][a-z0-9_-]*", _role):
+                notes.append("v5 adapter role invalid; skipped")
+                continue
+            if _role in _seen_roles or _role in ("openqodex", "deepsec"):
+                notes.append(f"v5 adapter {_role} duplicate or reserved AI role; skipped")
+                continue
+            if _kind not in _model_adapter.ADAPTER_KINDS:
+                notes.append(f"v5 adapter {_role} kind invalid; skipped")
+                continue
+            if not isinstance(_model, str) or not _model:
+                notes.append(f"v5 adapter {_role} model missing; skipped")
+                continue
+            if not isinstance(_command, list) or not _command or any(not isinstance(p, str) or not p for p in _command):
+                notes.append(f"v5 adapter {_role} command missing; skipped")
+                continue
+            _seen_roles.add(_role)
+            _job = {"job_id": f"v5-{_role}", "role": _role, "kind": _kind,
+                    "provider": _entry.get("provider") or Path(_command[0]).name, "model": _model,
+                    "effort": _entry.get("effort"), "level": _entry.get("level") or "test",
+                    "consent": _entry.get("consent") is True, "remote": _entry.get("remote") is True,
+                    "destination": _entry.get("destination"),
+                    "policy": _entry.get("policy") or ctx.get("execution_policy") or {},
+                    "max_tokens": _entry.get("max_tokens"),
+                    "timeout_seconds": _entry.get("timeout_seconds") or ctx.get("ai_timeout") or 120,
+                    "attempts": 0, "model_revision": _entry.get("model_revision"),
+                    "approval_id": _entry.get("approval_id"), "command": list(_command)}
+            try:
+                _prompt_sha = _hashlib.sha256(_model_adapter.request(_job, _packet_obj)).hexdigest()
+            except ValueError:
+                _prompt_sha = _hashlib.sha256(_model_adapter._canonical(_packet_obj)).hexdigest()
+            _command_sha = _hashlib.sha256(_json.dumps(list(_command), sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+            def _bridge(raw, kind, timeout, _command=tuple(_command), _model=_model, _job_id=_job["job_id"], _source=str(source)):
+                try:
+                    _proc = subprocess.run(list(_command), input=raw, capture_output=True, timeout=timeout, env=_child_env(scratch=scratch_dir), cwd=_source)
+                except subprocess.TimeoutExpired as _e:
+                    raise TimeoutError(str(_e)) from _e
+                if _proc.returncode != 0 and not _proc.stdout:
+                    raise OSError(f"adapter bridge exited {_proc.returncode}")
+                _meta = {"provider": Path(_command[0]).name, "model": _model, "session_id": f"cli:{_job_id}"}
+                return {"data": _proc.stdout, "meta": _meta}
+
+            _step_id = f"review:{_role}"
+            _existing = previous.get(_step_id)
+            _existing_binding = {}
+            if isinstance(_existing, dict):
+                _existing_binding = ((_existing.get("data") or {}).get("v5_binding") or _existing.get("v5_binding") or {})
+                if not isinstance(_existing_binding, dict):
+                    _existing_binding = {}
+            _probe_ctx = dict(ctx)
+            _probe_ctx["v5_binding"] = {"role": _role, "model": _model,
+                                        "model_revision": _entry.get("model_revision") or _model,
+                                        "prompt_sha256": _prompt_sha,
+                                        "approval_id": _entry.get("approval_id") or _entry.get("destination") or "",
+                                        "provider": _existing_binding.get("provider"),
+                                        "session_id": _existing_binding.get("session_id"),
+                                        "command_sha256": _command_sha}
+            _probe_ctx["versions"] = {**versions, "review-v5": _model}
+            if _existing and step_reusable(_existing, _probe_ctx):
+                state["steps"][_step_id] = _existing
+                notes.append(f"reused completed step {_step_id}")
+            else:
+                v5_jobs.append((_role, _job, _bridge, _packet_obj))
     reusable_jobs = []
     for kind in ai_jobs:
         existing = previous.get(f"review:{kind}")
@@ -689,6 +798,24 @@ def do_run(args):
                 kind = futures[future]
                 state["steps"][f"review:{kind}"] = future.result()
                 write_json(run_dir / "state.json", state)
+    if v5_jobs:
+        # Bridges execute in the shared materialized source (the per-job
+        # disposable copy is made inside providers), so run them
+        # sequentially and verify the shared source after each bridge.
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            futures = {pool.submit(run_v5_review, job, ctx, bridge, pkt): role for role, job, bridge, pkt in v5_jobs}
+            for future in concurrent.futures.as_completed(futures):
+                _role = futures[future]
+                state["steps"][f"review:{_role}"] = future.result()
+                write_json(run_dir / "state.json", state)
+                try:
+                    _workspace.verify_workspace(repo, plan, source)
+                except ValueError as error:
+                    _step = state["steps"][f"review:{_role}"]
+                    if isinstance(_step, dict):
+                        _step.setdefault("data", {})["outcome"] = "error"
+                        _step["data"]["status_note"] = f"v5 bridge mutated shared source: {error}"
+                    write_json(run_dir / "state.json", state)
     state["notes"] = notes
     state["preflight"] = found
     write_json(run_dir / "state.json", state)

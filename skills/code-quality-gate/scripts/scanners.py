@@ -68,7 +68,14 @@ def _bound_inputs(tool, tool_version, identity, ctx):
             "tool_version": tool_version, "executable_sha256": identity,
             "config_sha256": ctx.get("config_sha256"), "implementation_sha256": ctx.get("implementation_sha256"),
             "ruleset_sha256": (ctx.get("ruleset_sha256s") or {}).get(tool),
-            "policy_id": plan.get("policy_id"), "packet_sha256": ctx.get("packet_sha256")}
+            "policy_id": plan.get("policy_id"), "packet_sha256": ctx.get("packet_sha256"),
+            "v5_role": (ctx.get("v5_binding") or {}).get("role"), "v5_model": (ctx.get("v5_binding") or {}).get("model"),
+            "v5_model_revision": (ctx.get("v5_binding") or {}).get("model_revision"),
+            "v5_prompt_sha256": (ctx.get("v5_binding") or {}).get("prompt_sha256"),
+            "v5_approval_id": (ctx.get("v5_binding") or {}).get("approval_id"),
+            "v5_provider": (ctx.get("v5_binding") or {}).get("provider"),
+            "v5_session_id": (ctx.get("v5_binding") or {}).get("session_id"),
+            "v5_command_sha256": (ctx.get("v5_binding") or {}).get("command_sha256")}
 
 
 def bind_step(step, executable, ctx):
@@ -79,6 +86,9 @@ def bind_step(step, executable, ctx):
     step.data["implementation_sha256"] = ctx.get("implementation_sha256")
     step.data["policy_id"] = plan.get("policy_id")
     step.data["packet_sha256"] = ctx.get("packet_sha256")
+    _binding = {k: v for k, v in (ctx.get("v5_binding") or {}).items() if v}
+    if _binding:
+        step.data["v5_binding"] = _binding
     if isinstance(executable, (list, tuple)):
         parts = [str(part) for part in executable]
     else:
