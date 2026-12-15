@@ -92,7 +92,7 @@ def trial_envelope(digest):
     }
 
 
-def full_matrix(*, families=10, split="sealed", first_arm_localized=True):
+def full_matrix(*, families=30, split="sealed", first_arm_localized=True):
     rows = []
     for index in range(families):
         family = f"f{index:02}"
@@ -189,7 +189,7 @@ class MetricsTests(unittest.TestCase):
         self.assertFalse(paired(rows, "full", 17)["claim_allowed"])
         dev, _ = bind_inventory(full_matrix(split="dev", first_arm_localized=False))
         self.assertFalse(paired(dev, "full", 17)["claim_allowed"])
-        small, _ = bind_inventory(full_matrix(families=9, first_arm_localized=False))
+        small, _ = bind_inventory(full_matrix(families=29, first_arm_localized=False))
         self.assertFalse(paired(small, "full", 17)["claim_allowed"])
 
     def test_incomplete_matrix_unresolved_labels_and_incomparability_withhold(self):
@@ -294,10 +294,10 @@ class MetricsTests(unittest.TestCase):
             self.assertEqual(full["denominators"]["true_positives"], 1)
             self.assertEqual(full["denominators"]["false_positives"], 0)
             self.assertEqual(full["precision"], 1)
-            self.assertEqual(full["critical_recall"], 0.1)
-            self.assertEqual(full["cross_file_recall"], 0.1)
+            self.assertAlmostEqual(full["critical_recall"], 1 / 30)
+            self.assertAlmostEqual(full["cross_file_recall"], 1 / 30)
             self.assertEqual(full["clean_false_block_rate"], 1)
-            self.assertEqual(full["denominators"]["clean_controls"], 10)
+            self.assertEqual(full["denominators"]["clean_controls"], 30)
             self.assertEqual(full["denominators"]["clean_gate_outcomes"], 1)
 
 

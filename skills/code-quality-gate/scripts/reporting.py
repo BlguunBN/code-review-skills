@@ -92,12 +92,43 @@ def _config_for(args):
     return config, repo
 
 
+def _v5_readiness(config):
+    v5 = config.get("v5") if isinstance(config, dict) else None
+    matrix = {"enabled": bool(isinstance(v5, dict) and v5.get("enabled")),
+              "preview_ready": False,
+              "graph": {"qualified_versions": [], "disabled_versions": []},
+              "worker": {"policy_valid": None, "qualified": False},
+              "states": ["HOSTILE_QUALIFICATION_PENDING", "QUALITY_NOT_ESTABLISHED"],
+              "release_qualified": False}
+    try:
+        import oq_graph
+        for version, contract in sorted(oq_graph.CONTRACTS.items()):
+            (matrix["graph"]["qualified_versions"] if contract.get("enabled")
+             else matrix["graph"]["disabled_versions"]).append(version)
+    except (ImportError, AttributeError):
+        pass
+    if isinstance(config, dict) and isinstance(config.get("worker"), dict):
+        try:
+            import worker
+            policy = worker.policy_from_config(config)
+            worker.validate_policy(policy)
+            matrix["worker"]["policy_valid"] = True
+        except (ImportError, AttributeError, ValueError, KeyError, TypeError):
+            matrix["worker"]["policy_valid"] = False
+    return matrix
+
+
 def do_doctor(args):
     config, _ = _config_for(args)
     found = preflight(config)
+    v5_readiness = _v5_readiness(config)
     tools = found["tools"]
     missing = [name for name, info in tools.items() if name != "git" and not info.get("available")]
     say(f"python {found['python']} on {found['platform']}")
+    say(f"v5 enabled={v5_readiness['enabled']} graph_qualified="
+        f"{','.join(v5_readiness['graph']['qualified_versions']) or 'none'} "
+        f"worker_policy_valid={v5_readiness['worker']['policy_valid']} "
+        f"states={','.join(v5_readiness['states'])}")
     git_info = tools.get("git") or {}
     say(f"git {'available ' + str(git_info.get('version')) if git_info.get('available') else 'MISSING'}")
     for name, info in sorted(tools.items()):
@@ -115,7 +146,8 @@ def do_doctor(args):
                    for name, info in tools.items()}
         print(json.dumps(build_envelope("doctor", None,
                                         {"execution_status": "complete", "tools": summary,
-                                         "missing_checks": sorted(missing)}), indent=2))
+                                         "missing_checks": sorted(missing),
+                                         "v5_readiness": v5_readiness}), indent=2))
         store.ENVELOPE_DONE = True
     return 0
 
@@ -190,16 +222,92 @@ def do_findings(args):
     return 0
 
 
+_SARIF_LEVELS = {"critical": "error", "high": "error", "medium": "warning",
+                 "low": "note", "info": "note"}
+
+
+def _sarif_uri(path):
+    if not isinstance(path, str) or not path or "\\" in path or path.startswith("/"):
+        return "unknown"
+    if re.match(r"^[A-Za-z]:", path):
+        return "unknown"
+    parts = path.split("/")
+    if any(part in ("", "..") for part in parts):
+        return "unknown"
+    return path
+
+
+def sarif_report(report, plan=None):
+    """Serialize report findings to deterministic SARIF 2.1.0 (no raw evidence)."""
+    report = report if isinstance(report, dict) else {}
+    plan = plan if isinstance(plan, dict) else {}
+    findings = report.get("findings") if isinstance(report.get("findings"), list) else []
+    rules = {}
+    results = []
+    for finding in findings:
+        if not isinstance(finding, dict):
+            continue
+        rule_id = str(finding.get("rule") or finding.get("category") or "reviewgate-finding")
+        path = finding.get("path")
+        line = finding.get("line")
+        path = _sarif_uri(path)
+        if type(line) is not int or line < 1:
+            line = 1
+        severity = finding.get("severity")
+        level = _SARIF_LEVELS.get(severity if isinstance(severity, str) else "", "warning")
+        rules.setdefault(rule_id, {
+            "id": rule_id,
+            "name": rule_id,
+            "shortDescription": {"text": str(finding.get("category") or "review finding")},
+        })
+        message = str(finding.get("title") or finding.get("summary") or rule_id)
+        result = {
+            "ruleId": rule_id,
+            "level": level,
+            "message": {"text": message},
+            "locations": [{"physicalLocation": {
+                "artifactLocation": {"uri": path},
+                "region": {"startLine": line}}}],
+            "properties": {
+                "category": finding.get("category"),
+                "state": finding.get("state"),
+                "fingerprint": finding.get("fingerprint"),
+            },
+        }
+        results.append(result)
+    return {
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [{
+            "tool": {"driver": {"name": "ReviewGate", "rules": [rules[key] for key in sorted(rules)]}},
+            "results": results,
+            "properties": {
+                "verdict": report.get("verdict"),
+                "plan_id": plan.get("plan_id"),
+                "snapshot_id": plan.get("snapshot_id"),
+            },
+        }],
+    }
+
+
 def do_report(args):
     run_dir = Path(args.run_dir).resolve()
     report_path = run_dir / "report.json"
     require(report_path.is_file(), f"no report in {run_dir}; run review first")
     report = load_json(report_path)
+    plan = load_json(run_dir / "plan.json") if (run_dir / "plan.json").is_file() else {}
+    state = load_json(run_dir / "state.json") if (run_dir / "state.json").is_file() else {}
+    if getattr(args, "format", "md") == "sarif":
+        text = json.dumps(sarif_report(report, plan), indent=2, sort_keys=True) + "\n"
+        if getattr(args, "out", None):
+            Path(args.out).write_text(text, encoding="utf-8", newline="\n")
+            say(str(args.out))
+        else:
+            say(text.rstrip())
+        return 0
     if getattr(args, "format", "md") == "json":
         say(json.dumps(report, indent=2))
         return 0
-    plan = load_json(run_dir / "plan.json") if (run_dir / "plan.json").is_file() else {}
-    state = load_json(run_dir / "state.json") if (run_dir / "state.json").is_file() else {}
     readiness = state.get("last_readiness") or {}
     lines = [f"# Review report", "", f"Verdict: {report.get('verdict')}  Mode: {plan.get('mode')}  Risk: {plan.get('risk')}",
              f"Snapshot: `{plan.get('snapshot_id')}`  Plan: `{plan.get('plan_id')}`", ""]

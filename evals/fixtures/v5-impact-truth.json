@@ -1,0 +1,74 @@
+{
+  "version": 1,
+  "scope": "synthetic context/impact ground-truth (not a bug-detection benchmark)",
+  "cases": [
+    {
+      "id": "ts-removed-authorization-guard",
+      "language": "typescript",
+      "changed_paths": [
+        "src/guard.ts"
+      ],
+      "expected_signals": [
+        "authorization"
+      ],
+      "expected_affected_paths": [
+        "src/guard.ts",
+        "src/callers.ts",
+        "src/data.ts"
+      ],
+      "expected_edge_kinds": [
+        "calls",
+        "tests",
+        "reads"
+      ],
+      "required_omissions": [
+        "edge-invalid",
+        "edge-forbidden"
+      ],
+      "confidence_tier": "certain+likely",
+      "mode_floor": "DEEP"
+    },
+    {
+      "id": "sql-rls-policy-change",
+      "language": "sql",
+      "changed_paths": [
+        "supabase/migrations/001_policies.sql"
+      ],
+      "expected_signals": [
+        "database",
+        "authorization"
+      ],
+      "expected_affected_paths": [
+        "supabase/migrations/001_policies.sql"
+      ],
+      "expected_edge_kinds": [],
+      "required_omissions": [
+        "graph-unavailable"
+      ],
+      "confidence_tier": "omitted-graph",
+      "mode_floor": "DEEP"
+    },
+    {
+      "id": "tsx-react-hook-and-python-dynamic-import",
+      "language": "tsx+python",
+      "changed_paths": [
+        "src/panel.tsx",
+        "src/plugin.py"
+      ],
+      "expected_signals": [
+        "frontend",
+        "execution"
+      ],
+      "expected_affected_paths": [
+        "src/panel.tsx",
+        "src/plugin.py"
+      ],
+      "expected_edge_kinds": [],
+      "required_omissions": [
+        "graph-unavailable"
+      ],
+      "confidence_tier": "omitted-graph",
+      "mode_floor": "DEEP"
+    }
+  ]
+}

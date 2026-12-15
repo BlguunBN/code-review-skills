@@ -13,7 +13,7 @@ from v5_trial import ARMS, IDENTITY_FIELDS, _validate_identity
 
 
 BOOTSTRAP_REPLICATES = 10_000
-MIN_HOLDOUT_FAMILIES = 10
+MIN_HOLDOUT_FAMILIES = 30
 TARGETS = {
     "critical_recall": 0.85,
     "high_recall": 0.80,
@@ -437,7 +437,7 @@ def paired(rows: list[dict], arm: str, seed: int) -> dict:
     sealed_ids = [case_id for case_id in expected_ids if by_case[case_id]["split"] == "sealed"]
     sealed_families = sorted({by_case[case_id]["family"] for case_id in sealed_ids})
     if len(sealed_families) < MIN_HOLDOUT_FAMILIES:
-        result["reasons"].append("fewer than ten sealed holdout families")
+        result["reasons"].append("fewer than 30 sealed holdout families")
     if any(row.get("unresolved_labels", 0) or row.get("comparison_published") is not True for row in rows):
         result["reasons"].append("unresolved adjudication labels")
     if any(not _pair_is_comparable(by_case[case_id]["arms"]["plain"], by_case[case_id]["arms"][arm]) for case_id in expected_ids):

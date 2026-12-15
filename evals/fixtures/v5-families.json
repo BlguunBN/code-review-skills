@@ -39,10 +39,38 @@
     "f37": "dev",
     "f38": "dev",
     "f39": "dev",
-    "f40": "sealed"
+    "f40": "sealed",
+    "f41": "sealed",
+    "f42": "sealed",
+    "f43": "sealed",
+    "f44": "sealed",
+    "f45": "sealed",
+    "f46": "sealed",
+    "f47": "sealed",
+    "f48": "sealed",
+    "f49": "sealed",
+    "f50": "sealed",
+    "f51": "sealed",
+    "f52": "sealed",
+    "f53": "sealed",
+    "f54": "sealed",
+    "f55": "sealed",
+    "f56": "sealed",
+    "f57": "sealed",
+    "f58": "sealed",
+    "f59": "sealed",
+    "f60": "sealed"
   },
-  "pilot": ["f01", "f02", "f03", "f05"],
-  "controls": {"dev": 30, "sealed": 10},
+  "pilot": [
+    "f01",
+    "f02",
+    "f03",
+    "f05"
+  ],
+  "controls": {
+    "dev": 30,
+    "sealed": 30
+  },
   "defects": {
     "dev": {
       "authorization": 22,
@@ -55,14 +83,14 @@
       "dependency": 8
     },
     "sealed": {
-      "authorization": 8,
-      "rls": 6,
-      "cross-file": 6,
-      "async": 5,
-      "business": 5,
-      "frontend": 4,
-      "api": 4,
-      "dependency": 2
+      "authorization": 24,
+      "rls": 18,
+      "cross-file": 18,
+      "async": 15,
+      "business": 15,
+      "frontend": 12,
+      "api": 12,
+      "dependency": 6
     }
   }
 }

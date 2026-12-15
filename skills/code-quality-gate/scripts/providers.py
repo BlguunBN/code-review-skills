@@ -117,6 +117,10 @@ def _run_v5_review_inner(job, ctx, transport, packet, raw_request, job_source):
     step.data["context_delivery"] = "delivered"
     binding["provider"] = result.get("provider")
     binding["session_id"] = result.get("session_id")
+    if isinstance(result.get("revision"), str) and result["revision"]:
+        binding["model_revision"] = result["revision"]
+    if isinstance(result.get("execution_receipt"), str):
+        binding["execution_receipt"] = result["execution_receipt"]
     if isinstance(result.get("model"), str) and result["model"]:
         binding["model"] = result["model"]
     job_ctx["v5_binding"] = dict(binding)
@@ -124,7 +128,10 @@ def _run_v5_review_inner(job, ctx, transport, packet, raw_request, job_source):
     step.data["tool_version"] = binding["model"] or "unknown"
     bind_step(step, executable_prefix("review-v5", job_ctx.get("config") or {}), job_ctx)
     log.write_text(json.dumps({"provider": result.get("provider"), "model": result.get("model"),
-                                "session_id": result.get("session_id"), "attempts": result.get("attempts"),
+                                "revision": result.get("revision"),
+                                "session_id": result.get("session_id"),
+                                "execution_receipt": result.get("execution_receipt"),
+                                "attempts": result.get("attempts"),
                                 "status": result.get("status")}, sort_keys=True) + "\n", encoding="utf-8")
     payload = result.get("raw") if isinstance(result.get("raw"), dict) else {}
     write_json(raw, payload)

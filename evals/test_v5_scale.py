@@ -21,6 +21,26 @@ SEAL_CONTRACTS = (
     "The search cursor describes the last complete sort key, including its stable tie breaker. A page boundary cannot silently skip equal-ranked records.",
     "An uploaded worksheet becomes visible only after its scan receipt matches the immutable object digest. A failed scan must not publish the original object.",
     "The retention worker deletes only rows older than the tenant's configured interval. A future-dated correction remains available to the case owner.",
+    "Invoice aggregation sums only settled ledger entries inside the billing period. Voided charges never contribute to the printed total.",
+    "A timed exam submission locks the answer sheet after the network grace window. Late packets never overwrite an already graded attempt.",
+    "The inventory sync ignores warehouse events older than the last accepted revision. Out-of-order deltas cannot revive a removed SKU.",
+    "A patient referral transfers ownership only when the receiving clinic accepts the signed consent. Pending referrals remain private to the origin clinic.",
+    "The payroll export excludes terminated employees after their final pay date. Retroactive bonuses still require an active approval record.",
+    "A delivery route shares its live location only with the assigned driver and dispatcher. Completed routes expire from the tracking cache.",
+    "The course forum hides deleted threads from students while retaining moderator audit history. Restored threads keep their original author.",
+    "A bank transfer reserves funds before writing the external ledger entry. Failed settlement releases the reservation exactly once.",
+    "The survey builder rejects branching rules that reference questions from another workspace. Draft previews never publish cross-tenant logic.",
+    "A support ticket merge preserves internal notes from both tickets. Customer-visible replies remain attached to the original thread.",
+    "The device enrollment endpoint accepts a certificate only when its serial matches an unexpired fleet record. Revoked devices cannot re-enroll silently.",
+    "A payroll adjustment requires two distinct approvers before changing a locked pay run. The same approver cannot satisfy both slots.",
+    "The notification digest collapses duplicate alerts for one recipient within an hour. Read alerts do not reappear in the afternoon email.",
+    "A clinical scheduling search returns slots from the requesting practitioner's clinic. Shared rooms never expose another clinic's appointments.",
+    "The grant proposal budget block prohibits spending categories that the awarding agency excluded. Draft allocations cannot bypass the funder cap.",
+    "The inventory forecast drops negative demand outliers flagged by the warehouse audit. Missing history remains an explicit data gap.",
+    "A student transcript release requires the registrar to verify the destination institution. Cached links expire after the pickup window.",
+    "The escrow release job checks that both inspection reports are final before paying the contractor. Open disputes suspend release.",
+    "A warehouse transfer accepts only pallet labels belonging to the source facility. Mis-scanned pallets stay quarantined for review.",
+    "A waitlist promotion confirms the patient still needs an appointment before releasing the held slot. Cancelled requests never consume capacity.",
 )
 SEAL_SOURCES = (
     ("archive.py", "def export_item(item, campus, recipient):\n    return item.campus_id == campus.id and recipient.active\n", "def export_item(item, campus, recipient):\n    return item.campus_id == campus.id and recipient.campus_id == campus.id and recipient.active\n"),
@@ -45,6 +65,14 @@ def _changed_path(case):
 
 
 def sealed_stand_ins():
+    """Synthetic interface stand-ins for custody/audit plumbing only.
+
+    The ten source templates are intentionally repetitive and carry generated
+    case tags. They validate partition, witness and audit structure; they are
+    not the private 30-family holdout and must never be cited as detection
+    evidence. The real sealed key is operator-only and needs independently
+    authored defect families.
+    """
     catalog = json.loads((FIXTURES / "v5-families.json").read_text(encoding="utf-8"))
     slots = sorted(family for family, split in catalog["families"].items() if split == "sealed")
     categories = [category for category, count in sorted(catalog["defects"]["sealed"].items()) for _ in range(count)]
@@ -58,10 +86,10 @@ def sealed_stand_ins():
     cursor = 0
     for family_index, family in enumerate(slots):
         contract = SEAL_CONTRACTS[family_index]
-        path, before, after = SEAL_SOURCES[family_index]
+        path, before, after = SEAL_SOURCES[family_index % len(SEAL_SOURCES)]
         for index in range(5):
             truth = None
-            candidate_after = after + f"\n# stand-in {family}-{index}\n"
+            candidate_after = after + f'\n# stand-in "{family}-{index}"\n'
             if index < 4:
                 category = categories[cursor]
                 cursor += 1
@@ -74,7 +102,7 @@ def sealed_stand_ins():
                     "cross_file": index == family_index % 4 or category == "cross-file",
                 }
             else:
-                candidate_after = before + f"\n# safe stand-in {family}\n"
+                candidate_after = before + f'\n# safe stand-in "{family}"\n'
             support_path = f"src/{family}_consumer.py"
             support_symbol = symbols[path]
             support_source = f"from .{family}_service import {support_symbol}\n\ndef consume(value):\n    return {support_symbol}\n"
@@ -147,10 +175,10 @@ class ScaleTests(unittest.TestCase):
         result = audit_set(dev, sealed)
         self.assertEqual(result["status"], "development-and-sealed-structure-validated")
         self.assertEqual(result["development"]["case_count"], 150)
-        self.assertEqual(result["sealed"]["case_count"], 50)
+        self.assertEqual(result["sealed"]["case_count"], 150)
         self.assertFalse(result["quality_claim_allowed"])
-        self.assertEqual(len(sealed), 50)
-        with self.assertRaisesRegex(ValueError, "family overlap|50|development family"):
+        self.assertEqual(len(sealed), 150)
+        with self.assertRaisesRegex(ValueError, "family overlap|150|development family"):
             audit_set(dev, dev[:50])
 
     def test_rejects_missing_cases_and_severity_or_category_imbalance(self):
@@ -346,7 +374,7 @@ class ScaleTests(unittest.TestCase):
         self.assertEqual(result["sealed"], None)
         self.assertEqual(result["status"], "development-only")
         self.assertFalse(result["holdout_claim_allowed"])
-        with self.assertRaisesRegex(ValueError, "50"):
+        with self.assertRaisesRegex(ValueError, "150"):
             audit_set(cases, [])
         with self.assertRaisesRegex(ValueError, "sealed fixture fields"):
             audit_set(cases, [{"family": []}])

@@ -202,6 +202,11 @@ class DatabaseJobTests(unittest.TestCase):
             valid_policy())
         argv = worker.build_argv(dict(job, scratch="/tmp/rg-scratch", timeout=600, tools=[]),
                                  {"runtime": "/usr/bin/podman", "image": job["image"], "uid": 1000,
+                                  "runtime_sha256": "b" * 64, "runtime_version": "test",
+                                  "image_config_sha256": "c" * 64,
+                                  "entrypoint_sha256": {"capture": "d" * 64, "execute": "e" * 64},
+                                  "mount_roots": {"bundle": "/operator", "tools": ["/opt/tools"],
+                                                  "scratch": "/tmp"},
                                   "limits": {"memory": "1g", "cpus": "2", "pids": 128},
                                   "entrypoints": {"capture": "/opt/reviewgate/capture",
                                                   "execute": "/opt/reviewgate/run"},

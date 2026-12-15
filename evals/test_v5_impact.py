@@ -269,5 +269,64 @@ class ProfileTests(unittest.TestCase):
         self.assertIn("database-policy-tests", policy["surface_checks"]["database"])
 
 
+
+
+class GroundTruthImpactTests(unittest.TestCase):
+    def test_multi_language_ground_truth_fixture_records_expected_relationships(self):
+        import json
+        truth = json.loads((ROOT / "evals/fixtures/v5-impact-truth.json").read_text(encoding="utf-8"))
+        self.assertEqual(truth["version"], 1)
+        cases = {case["id"]: case for case in truth["cases"]}
+        self.assertIn("typescript", {case["language"] for case in truth["cases"]})
+        self.assertTrue(any("tsx" in case["language"] for case in truth["cases"]))
+        self.assertTrue(any("sql" in case["language"] for case in truth["cases"]))
+        guard = cases["ts-removed-authorization-guard"]
+        self.assertIn("authorization", guard["expected_signals"])
+        self.assertIn("src/callers.ts", guard["expected_affected_paths"])
+        self.assertIn("edge-forbidden", guard["required_omissions"])
+        for case in truth["cases"]:
+            self.assertIn(case["confidence_tier"], ("certain+likely", "omitted-graph"))
+            self.assertIn(case["mode_floor"], ("STANDARD", "DEEP", "ARCHITECTURE"))
+
+    def test_sql_ground_truth_case_runs_through_impact_analyze(self):
+        with impact_fixture(
+            {"supabase/migrations/001_policies.sql": "create table t (id text);\n"},
+            {"supabase/migrations/001_policies.sql":
+             "create policy p on t using (auth.uid() = owner);\n"}) as ctx:
+            result = analyze(ctx["plan"], ctx["source"], EMPTY_GRAPH)
+        self.assertIn("database", result["signals"])
+        self.assertIn("authorization", result["signals"])
+        self.assertEqual(result["mode"], "DEEP")
+        self.assertIn("supabase/migrations/001_policies.sql",
+                      {hunk["path"] for hunk in result["hunks"]})
+        self.assertIn("graph-unavailable", result["omissions"])
+        self.assertFalse(result["graph_coverage"]["qualified"])
+
+    def test_tsx_and_python_ground_truth_case_runs_through_impact_analyze(self):
+        with impact_fixture(
+            {"src/panel.tsx": "export function Panel() { useEffect(load, []); }\n",
+             "src/plugin.py": "import json\n"},
+            {"src/panel.tsx": "export function Panel() { useEffect(next, [a]); }\n",
+             "src/plugin.py": "import importlib\nmod = importlib.import_module(name)\n"}) as ctx:
+            result = analyze(ctx["plan"], ctx["source"], EMPTY_GRAPH)
+        self.assertIn("frontend", result["signals"])
+        self.assertIn("execution", result["signals"])
+        self.assertEqual(result["mode"], "DEEP")
+        self.assertEqual({hunk["path"] for hunk in result["hunks"]},
+                         {"src/panel.tsx", "src/plugin.py"})
+        self.assertIn("graph-unavailable", result["omissions"])
+
+    def test_sql_rls_and_dynamic_python_signals_match_ground_truth(self):
+        self.assertEqual(set(signals("supabase/migrations/001_policies.sql",
+                                     "create policy p on t using (auth.uid() = owner)",
+                                     "create policy p on t with check (auth.uid() = owner)")),
+                         {"database", "authorization"})
+        self.assertEqual(set(signals("src/plugin.py", "import importlib",
+                                     "mod = importlib.import_module(name)")),
+                         {"execution"})
+        self.assertEqual(set(signals("src/panel.tsx", "useEffect(fn)",
+                                     "useEffect(next, [a])")),
+                         {"frontend"})
+
 if __name__ == "__main__":
     unittest.main()

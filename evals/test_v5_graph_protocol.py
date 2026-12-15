@@ -457,5 +457,21 @@ class GenerationTests(unittest.TestCase):
         self.assertEqual(timeout["error"], "timeout")
 
 
+class CoverageTests(unittest.TestCase):
+    def test_disabled_partial_and_complete_coverage_states(self):
+        with protocol_fixture("working") as ctx:
+            collected = oq_graph.collect(ctx, ProtocolInvoker())
+            self.assertEqual(collected["coverage"]["status"], "unavailable")
+            self.assertFalse(collected["coverage"]["qualified"])
+            with patch.dict(oq_graph.CONTRACTS, {"0.29.0": enabled_test_contract()}):
+                failed = oq_graph.collect(ctx, ProtocolInvoker(failure="callers"))
+            self.assertEqual(failed["coverage"]["status"], "partial")
+            self.assertFalse(failed["coverage"]["qualified"])
+            with patch.dict(oq_graph.CONTRACTS, {"0.29.0": enabled_test_contract()}):
+                complete = oq_graph.collect(ctx, ProtocolInvoker())
+            self.assertEqual(complete["coverage"]["status"], "complete")
+            self.assertTrue(complete["coverage"]["qualified"])
+            self.assertIn("typescript", complete["coverage"]["languages"])
+
 if __name__ == "__main__":
     unittest.main()

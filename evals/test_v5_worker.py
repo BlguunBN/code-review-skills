@@ -1,6 +1,7 @@
 """V5 C3 — isolated worker routing: fixed argv, frames, no host fallback."""
 
 import base64
+import hashlib
 import json
 import os
 import subprocess
@@ -26,9 +27,18 @@ IMAGE = "registry.local/reviewgate@sha256:" + "a" * 64
 
 
 def valid_policy(runtime="/usr/bin/podman"):
+    runtime_path = Path(runtime)
+    digest = (hashlib.sha256(runtime_path.read_bytes()).hexdigest()
+              if runtime_path.is_file() else "b" * 64)
     return {
         "runtime": runtime,
+        "runtime_sha256": digest,
+        "runtime_version": "synthetic-runtime",
         "image": IMAGE,
+        "image_config_sha256": "c" * 64,
+        "entrypoint_sha256": {"execute": "d" * 64, "capture": "e" * 64},
+        "mount_roots": {"bundle": "/operator/bundle", "tools": ["/opt/tools"],
+                        "scratch": "/run/reviewgate"},
         "network": "none",
         "uid": 1000,
         "limits": {"memory": "1g", "cpus": "2", "pids": 128},
@@ -146,6 +156,50 @@ class BuildArgvTests(unittest.TestCase):
             worker.build_argv(valid_job(bundle="/"), valid_policy())
 
 
+
+    def test_version_pin_requires_exact_token_not_substring(self):
+        policy = valid_policy(sys.executable)
+        policy["runtime_version"] = "3.1"
+        with self.assertRaises(ValueError):
+            worker.verify_runtime(policy)
+
+    def test_verify_entrypoints_hashes_match_and_tamper_fails(self):
+        policy = valid_policy()
+        paths = {"capture": "/opt/reviewgate/capture", "execute": "/opt/reviewgate/run"}
+        lines = "".join(f"{policy['entrypoint_sha256'][kind]}  {path}\n"
+                        for kind, path in paths.items()).encode("utf-8")
+
+        def invoker(argv, stdin_bytes, timeout):
+            return {"exit_code": 0, "stdout": lines, "stderr": b"", "seconds": 0.1,
+                    "error": None}
+
+        self.assertEqual(worker.verify_entrypoints(policy, invoker=invoker)["entrypoints"],
+                         policy["entrypoint_sha256"])
+        tampered = lines.replace(policy["entrypoint_sha256"]["execute"].encode(),
+                                 ("0" * 64).encode())
+        def bad(argv, stdin_bytes, timeout):
+            return {"exit_code": 0, "stdout": tampered, "stderr": b"", "seconds": 0.1,
+                    "error": None}
+        with self.assertRaises(ValueError):
+            worker.verify_entrypoints(policy, invoker=bad)
+
+    def test_sensitive_mount_paths_and_scratch_reuse_rejected(self):
+        with self.assertRaises(ValueError):
+            worker.build_argv(valid_job(bundle="/operator/bundle/.git"), valid_policy())
+        with self.assertRaises(ValueError):
+            worker.build_argv(valid_job(tools=["/opt/tools/docker.sock"]), valid_policy())
+        with self.assertRaises(ValueError):
+            worker.build_argv(valid_job(scratch="/run/reviewgate"), valid_policy())
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "scratch-root"
+            scratch = root / "job-1"
+            scratch.mkdir(parents=True)
+            (scratch / "stale.txt").write_text("old", encoding="utf-8")
+            policy = valid_policy()
+            policy["mount_roots"]["scratch"] = str(root)
+            with self.assertRaises(ValueError):
+                worker.build_argv(valid_job(scratch=str(scratch)), policy)
+
 class ExecuteTests(unittest.TestCase):
     def test_missing_runtime_binary_never_runs_on_host(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -166,7 +220,8 @@ class ExecuteTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             runtime = Path(tmp) / "fake-runtime"
             runtime.write_bytes(b"fake")
-            result = worker.execute(valid_job(), valid_policy(str(runtime)), invoker=invoker)
+            result = worker.execute(valid_job(), valid_policy(str(runtime)), invoker=invoker,
+                                    cleanup_check=lambda name: True)
         self.assertEqual(result["exit_code"], 0)
         self.assertEqual(result["stdout"], b"hello")
         self.assertEqual(result["artifacts"][0]["data"], b"DATA")
@@ -178,7 +233,8 @@ class ExecuteTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             runtime = Path(tmp) / "fake-runtime"
             runtime.write_bytes(b"fake")
-            return worker.execute(valid_job(), valid_policy(str(runtime)), invoker=invoker)
+            return worker.execute(valid_job(), valid_policy(str(runtime)), invoker=invoker,
+                                  cleanup_check=lambda name: True)
 
     def test_repeated_seq_rejected(self):
         stdout = frame("log", 0, b"a") + b"\n" + frame("log", 0, b"b") + b"\n"
@@ -335,7 +391,10 @@ class RoutingTests(unittest.TestCase):
                 "config": {},
                 "plan": {"plan_id": "p", "snapshot_id": "s", "snapshot": {}, "mode": "FAST"},
                 "timeout": 10,
-                "worker": dict(valid_policy(), bundle="/operator/bundle"),
+                "worker": dict(valid_policy(), bundle="/operator/bundle",
+                               mount_roots={"bundle": "/operator/bundle",
+                                            "tools": ["/opt/tools"],
+                                            "scratch": str(run_dir)}),
             }
             with mock.patch.object(scanners, "run_process") as host_run, \
                     mock.patch.object(scanners.worker, "execute", fake_execute):
@@ -476,6 +535,138 @@ class RestrictedCliTests(unittest.TestCase):
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn("worker", output.lower())
             self.assertFalse((run_dir / "plan.json").exists())
+
+
+
+
+class ProvenanceAndMountTests(unittest.TestCase):
+    def test_missing_policy_provenance_or_mount_roots_rejected(self):
+        for key in ("runtime_sha256", "runtime_version", "image_config_sha256",
+                    "entrypoint_sha256", "mount_roots"):
+            policy = valid_policy()
+            policy.pop(key)
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                worker.validate_policy(policy)
+
+    def test_extra_mounts_require_exact_policy_approval(self):
+        policy = valid_policy()
+        policy["mount_roots"]["mounts"] = [
+            {"source": "/opt/rules", "destination": "/rules", "read_only": True}]
+        job = valid_job(mounts=[{"source": "/opt/rules", "destination": "/rules",
+                                 "read_only": True}])
+        argv = worker.build_argv(job, policy)
+        self.assertIn("/opt/rules:/rules:ro", argv)
+        with self.assertRaises(ValueError):
+            worker.build_argv(valid_job(mounts=[{"source": "/opt/rules",
+                                                 "destination": "/other",
+                                                 "read_only": True}]), policy)
+        with self.assertRaises(ValueError):
+            worker.build_argv(valid_job(mounts=[{"source": "/opt/rules",
+                                                 "destination": "/rules",
+                                                 "read_only": False}]), policy)
+
+    def test_bundle_tool_and_scratch_outside_roots_rejected(self):
+        with self.assertRaises(ValueError):
+            worker.build_argv(valid_job(bundle="/operator/other"), valid_policy())
+        with self.assertRaises(ValueError):
+            worker.build_argv(valid_job(tools=["/tmp/tool"]), valid_policy())
+        with self.assertRaises(ValueError):
+            worker.build_argv(valid_job(scratch="/tmp/outside-job"), valid_policy())
+
+    def test_symlink_escape_from_approved_root_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "approved"
+            root.mkdir()
+            outside = Path(tmp) / "outside"
+            outside.mkdir()
+            link = root / "escape"
+            try:
+                link.symlink_to(outside, target_is_directory=True)
+            except (OSError, NotImplementedError):
+                self.skipTest("symlink creation unavailable")
+            policy = valid_policy()
+            policy["mount_roots"]["bundle"] = str(root)
+            with self.assertRaises(ValueError):
+                worker.build_argv(valid_job(bundle=str(link / "bundle")), policy)
+
+    def test_verify_runtime_hash_and_version_pins(self):
+        policy = valid_policy(sys.executable)
+        policy["runtime_version"] = ".".join(map(str, sys.version_info[:3]))
+        result = worker.verify_runtime(policy)
+        self.assertEqual(result["sha256"], policy["runtime_sha256"])
+        bad_hash = dict(policy, runtime_sha256="0" * 64)
+        with self.assertRaises(ValueError):
+            worker.verify_runtime(bad_hash)
+        bad_version = dict(policy, runtime_version="0.0.0-does-not-exist")
+        with self.assertRaises(ValueError):
+            worker.verify_runtime(bad_version)
+
+    def test_verify_image_config_digest(self):
+        config = {"Id": IMAGE, "Config": {"User": "1000"}}
+        policy = valid_policy()
+        policy["image_config_sha256"] = worker.image_config_digest(config)
+        probe = lambda argv: {"exit_code": 0, "stdout": json.dumps([config]).encode("utf-8"),
+                              "stderr": b"", "seconds": 0.1, "error": None}
+        result = worker.verify_image(policy, probe=probe)
+        self.assertEqual(result["config_sha256"], policy["image_config_sha256"])
+        with self.assertRaises(ValueError):
+            worker.verify_image(dict(policy, image_config_sha256="0" * 64), probe=probe)
+
+    def test_database_job_spec_is_only_allowed_scratch_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "scratch-root"
+            scratch = root / "database-policy-tests"
+            scratch.mkdir(parents=True)
+            (scratch / "db-job.json").write_text("{}", encoding="utf-8")
+            policy = valid_policy()
+            policy["mount_roots"]["scratch"] = str(root)
+            job = valid_job(scratch=str(scratch), expected={"instance_id": "x"})
+            argv = worker.build_argv(job, policy)
+            self.assertIn(f"{scratch}:/job", argv)
+            (scratch / "stale.txt").write_text("old", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                worker.build_argv(job, policy)
+
+    def test_entrypoint_paths_reject_shell_characters(self):
+        policy = valid_policy()
+        policy["entrypoints"]["execute"] = "/opt/reviewgate/run;id"
+        with self.assertRaises(ValueError):
+            worker.validate_policy(policy)
+
+    def test_execute_records_provenance_and_cleanup_failure_fails_closed(self):
+        def invoker(argv, stdin_bytes, timeout):
+            return {"exit_code": 0, "stdout": framed(b"ok"), "stderr": b"",
+                    "seconds": 0.1, "error": None}
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime = Path(tmp) / "fake-runtime"
+            runtime.write_bytes(b"fake")
+            policy = valid_policy(str(runtime))
+            ok = worker.execute(valid_job(), policy, invoker=invoker,
+                                cleanup_check=lambda name: True)
+            self.assertEqual(ok["provenance"]["image"], IMAGE)
+            self.assertEqual(len(ok["provenance"]["mount_manifest_sha256"]), 64)
+            self.assertTrue(ok["cleanup_verified"])
+            bad = worker.execute(valid_job(), policy, invoker=invoker,
+                                 cleanup_check=lambda name: False)
+            self.assertFalse(bad["cleanup_verified"])
+            self.assertIn("cleanup", bad["error"])
+
+    def test_cleanup_requires_positive_absence_query(self):
+        from types import SimpleNamespace
+        policy = valid_policy()
+        with mock.patch.object(worker.subprocess, "run",
+                               return_value=SimpleNamespace(returncode=1,
+                                                            stdout=b"", stderr=b"err")):
+            self.assertFalse(worker._cleanup(policy["runtime"], "reviewgate-job"))
+        with mock.patch.object(worker.subprocess, "run",
+                               return_value=SimpleNamespace(returncode=0, stdout=b"",
+                                                            stderr=b"")):
+            self.assertTrue(worker._cleanup(policy["runtime"], "reviewgate-job"))
+        with mock.patch.object(worker.subprocess, "run",
+                               return_value=SimpleNamespace(returncode=0,
+                                                            stdout=b"reviewgate-job\n",
+                                                            stderr=b"")):
+            self.assertFalse(worker._cleanup(policy["runtime"], "reviewgate-job"))
 
 
 if __name__ == "__main__":

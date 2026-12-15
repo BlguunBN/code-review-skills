@@ -27,7 +27,7 @@ def packet(**overrides):
 
 def candidate(cid, roles, **overrides):
     base = {"id": cid, "roles": list(roles), "consent": True, "level": "test",
-            "provider": "local", "model": "m1", "priority": 1,
+            "provider": "local", "model": "m1", "model_family": "fam-1", "priority": 1,
             "est_tokens": 100, "est_seconds": 10, "paid": False}
     base.update(overrides)
     return base
@@ -189,10 +189,34 @@ class CandidateSelectionTests(unittest.TestCase):
         self.assertEqual(result["budgets"]["reserved_tokens"], 100)
         self.assertEqual(result["budgets"]["remaining_tokens"], 50)
 
+    def test_distinct_model_requires_family_metadata(self):
+        primary = candidate("p", ["primary"], model="m1")
+        primary.pop("model_family")
+        challenger = candidate("c", ["challenger"], model="m2", model_family="fam-2")
+        result = routing.route(plan(mode="STANDARD"), {}, {"distinct_model": True},
+                               [primary, challenger])
+        self.assertEqual(result["status"], "incomplete")
+
+    def test_distinct_model_family_alias_skipped_for_challenger(self):
+        candidates = [
+            {"id": "p", "provider": "a", "model": "m1", "model_family": "fam-1", "roles": ["primary"],
+             "consent": True, "level": "test", "paid": False, "est_tokens": 10, "est_seconds": 1},
+            {"id": "c-alias", "provider": "b", "model": "m2", "model_family": "fam-1",
+             "roles": ["challenger"], "consent": True, "level": "test", "paid": False,
+             "est_tokens": 10, "est_seconds": 1},
+            {"id": "c-other", "provider": "c", "model": "m3", "model_family": "fam-2",
+             "roles": ["challenger"], "consent": True, "level": "test", "paid": False,
+             "est_tokens": 10, "est_seconds": 1},
+        ]
+        result = routing.route({"mode": "DEEP", "required_checks": ["v5-distinct-model"]},
+                               {"mode": "DEEP"}, {"distinct_model": True}, candidates)
+        jobs = {job["role"]: job["candidate_id"] for job in result["jobs"]}
+        self.assertEqual(jobs.get("challenger"), "c-other")
+
     def test_distinct_model_challenger(self):
         primary = candidate("p", ["primary"], model="m1")
         same = candidate("same", ["challenger"], model="m1", priority=0)
-        diff = candidate("diff", ["challenger"], model="m2", priority=5)
+        diff = candidate("diff", ["challenger"], model="m2", model_family="fam-2", priority=5)
         investigator = candidate("i", ["investigator"])
         result = routing.route(plan(mode="STANDARD"), {}, {"distinct_model": True},
                                [primary, investigator, same, diff])

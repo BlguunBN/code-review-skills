@@ -281,18 +281,22 @@ def prepare_context(ctx):
         raise ValueError("v5 graph mode is required but the graph is not complete; "
                          "refusing to hand off without mandatory graph evidence")
     from impact import analyze
-    from review_context import pack, receipt
+    from review_context import pack_with_stats, receipt
     analysis = analyze(plan, source, graph)
-    packet = pack(plan, graph, analysis, source, allow=settings["source_paths"])
+    packet, packet_stats = pack_with_stats(plan, graph, analysis, source,
+                                           allow=settings["source_paths"])
     packet_receipt = receipt(graph, packet)
     decoded = json.loads(packet.decode("utf-8"))
+    graph_coverage = decoded.get("graph_coverage") or {}
     info = {"reference": "context/packet.json", "sha256": packet_receipt["packet_sha256"],
             "status": decoded.get("graph_status") or graph.get("status"),
-            "mode": decoded.get("mode"), "omissions": decoded.get("omissions") or []}
+            "mode": decoded.get("mode"), "omissions": decoded.get("omissions") or [],
+            "graph_coverage": graph_coverage, "packet_stats": packet_stats}
     _atomic_write(run_dir / "context" / "packet.json", packet)
     receipt_doc = {"packet_sha256": packet_receipt["packet_sha256"],
                    "generation": packet_receipt["generation"],
-                   "graph_status": info["status"], "graph_version": decoded.get("graph_version")}
+                   "graph_status": info["status"], "graph_version": decoded.get("graph_version"),
+                   "graph_coverage": graph_coverage, "packet_stats": packet_stats}
     _atomic_write(run_dir / "context" / "graph-receipt.json",
                   json.dumps(receipt_doc, sort_keys=True, separators=(",", ":")).encode("utf-8"))
     return info

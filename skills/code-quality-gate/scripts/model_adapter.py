@@ -229,8 +229,17 @@ def invoke(job, packet, transport) -> dict:
     if not isinstance(meta, dict):
         raise ValueError("adapter transport metadata is required")
     provider, model, session_id = meta.get("provider"), meta.get("model"), meta.get("session_id")
+    revision, execution_receipt = meta.get("revision"), meta.get("execution_receipt")
     if not all(isinstance(v, str) and v.strip() for v in (provider, model, session_id)):
         raise ValueError("adapter transport metadata must bind provider, model, and session_id")
+    if not isinstance(revision, str) or not revision.strip():
+        raise ValueError("adapter transport metadata must bind a model revision")
+    if not isinstance(execution_receipt, str) or not execution_receipt.strip():
+        raise ValueError("adapter transport metadata must bind an execution receipt")
+    for field in ("provider", "model", "revision", "session_id"):
+        declared = parsed.get(field)
+        if declared is not None and declared != meta.get(field):
+            raise ValueError(f"adapter response {field} disagrees with trusted transport metadata")
     for key, expected in (("job_id", job["job_id"]), ("plan_id", packet.get("plan_id")),
                           ("snapshot_id", packet.get("snapshot_id")), ("packet_sha256", sha)):
         if expected is not None and parsed.get(key) != expected:
@@ -265,6 +274,7 @@ def invoke(job, packet, transport) -> dict:
     return {"status": status, "findings": findings, "coverage_paths": coverage,
             "invariants": invariants, "partial": partial,
             "provider": provider.strip(), "model": model.strip(), "session_id": session_id.strip(),
+            "revision": revision.strip(), "execution_receipt": execution_receipt.strip(),
             "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens},
             "attempts": job["attempts"], "raw": parsed}
 

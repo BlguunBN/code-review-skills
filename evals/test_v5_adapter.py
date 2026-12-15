@@ -51,7 +51,8 @@ def ok_parsed(packet, **overrides):
 
 
 def envelope(parsed, **meta_overrides):
-    meta = {"provider": "prov", "model": "m1", "session_id": "sess-1"}
+    meta = {"provider": "prov", "model": "m1", "session_id": "sess-1",
+            "revision": "rev-1", "execution_receipt": "receipt-1"}
     meta.update(meta_overrides)
     return {"data": json.dumps(parsed), "meta": meta}
 
@@ -177,6 +178,19 @@ class InvokeBindingTests(unittest.TestCase):
         transport = RecordingTransport(ok_parsed(packet, plan_id="other-plan"), packet)
         with self.assertRaises(ValueError):
             model_adapter.invoke(job, packet, transport)
+
+    def test_meta_requires_revision_and_receipt_and_rejects_body_impersonation(self):
+        packet = make_packet()
+        job = make_job()
+        for field in ("revision", "execution_receipt"):
+            def transport(raw, kind, timeout, field=field):
+                return envelope(ok_parsed(packet), **{field: ""})
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                model_adapter.invoke(job, packet, transport)
+        def impersonate(raw, kind, timeout):
+            return envelope(ok_parsed(packet, model="other-model"))
+        with self.assertRaises(ValueError):
+            model_adapter.invoke(job, packet, impersonate)
 
     def test_meta_missing_session_rejected(self):
         packet = make_packet()

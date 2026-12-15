@@ -182,6 +182,7 @@ def route(plan, packet, policy, available) -> dict:
     omissions = []
     reserved_tokens = 0
     primary_model = None
+    primary_family = None
     used_candidates = set()
     used_candidate_ids = set()
     for role in roles:
@@ -202,11 +203,19 @@ def route(plan, packet, policy, available) -> dict:
             cost = _candidate_cost(candidate, budgets, reserved_tokens)
             if cost is None:
                 continue
+            if distinct_model and role in ("primary", "challenger"):
+                family = candidate.get("model_family")
+                if not isinstance(family, str) or not family.strip():
+                    continue
             if role == "challenger" and distinct_model:
                 model = candidate.get("model")
                 if (not isinstance(model, str) or not model.strip()
                         or not isinstance(primary_model, str) or not primary_model.strip()
                         or model.strip() == primary_model.strip()):
+                    continue
+                family = candidate.get("model_family")
+                if (not isinstance(primary_family, str) or not primary_family.strip()
+                        or family.strip().lower() == primary_family.strip().lower()):
                     continue
             priority = candidate.get("priority")
             priority = priority if type(priority) is int else 2 ** 31
@@ -221,6 +230,7 @@ def route(plan, packet, policy, available) -> dict:
         reserved_tokens += cost
         if role == "primary":
             primary_model = candidate.get("model")
+            primary_family = candidate.get("model_family")
         jobs.append({"role": role, "check_id": ROLE_CHECKS[role],
                      "candidate_id": candidate.get("id"),
                      "provider": candidate.get("provider"),

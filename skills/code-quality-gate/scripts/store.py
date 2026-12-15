@@ -292,7 +292,11 @@ def evaluate_v5(plan, state, root) -> dict:
         binding = _v5_binding(challenger) if challenger is not None else {}
         requirement = {"distinct_model": "v5-distinct-model" in wanted,
                        "snapshot_id": plan.get("snapshot_id"),
-                       "canonical_models": plan.get("canonical_models")}
+                       "canonical_models": plan.get("canonical_models"),
+                       "model_families": plan.get("model_families"),
+                       "require_source_investigation": bool(
+                           plan.get("require_source_investigation") is True
+                           or plan.get("independent_investigation") is True)}
         saw_unresolved = False
         for finding in material:
             rec = challenges.get(finding.get("fingerprint"))
@@ -376,8 +380,14 @@ def evaluate_v5(plan, state, root) -> dict:
 
     def _graph():
         ctx = state.get("v5_context") if isinstance(state.get("v5_context"), dict) else {}
+        coverage = ctx.get("graph_coverage") if isinstance(ctx.get("graph_coverage"), dict) else {}
         status = ctx.get("status")
-        if isinstance(status, str) and status.strip().lower() == "complete":
+        coverage_status = coverage.get("status")
+        qualified = coverage.get("qualified") is True
+        if (isinstance(status, str) and status.strip().lower() == "complete"
+                and isinstance(coverage_status, str)
+                and coverage_status.strip().lower() == "complete"
+                and qualified is True):
             return _v5_record("v5-graph", "PASS", "graph coverage qualified")
         return _v5_record("v5-graph", "INCOMPLETE", "graph coverage missing or unqualified")
 
@@ -385,11 +395,22 @@ def evaluate_v5(plan, state, root) -> dict:
         import challenge as _challenge_mod
         if primary is None or challenger is None:
             return _v5_record("v5-distinct-model", "INCOMPLETE", "primary/challenger identity missing")
-        requirement = {"canonical_models": plan.get("canonical_models")}
+        requirement = {"canonical_models": plan.get("canonical_models"),
+                       "model_families": plan.get("model_families")}
         first = _challenge_mod._canonical_model(_v5_binding(primary).get("model"), requirement)
         second = _challenge_mod._canonical_model(_v5_binding(challenger).get("model"), requirement)
         first = first.strip().lower() if isinstance(first, str) else first
         second = second.strip().lower() if isinstance(second, str) else second
+        families = plan.get("model_families")
+        if isinstance(families, dict):
+            normalized = {str(key).strip().lower(): value for key, value in families.items()
+                          if isinstance(key, str) and isinstance(value, str)}
+            first_family = normalized.get(first)
+            second_family = normalized.get(second)
+            if (first_family and second_family
+                    and first_family.strip().lower() == second_family.strip().lower()):
+                return _v5_record("v5-distinct-model", "INCOMPLETE",
+                                  "primary and challenger model families aliased")
         _psess = _text(_v5_binding(primary).get("session_id"))
         _csess = _text(_v5_binding(challenger).get("session_id"))
         if first and second and first != second and _psess and _csess and _psess != _csess:

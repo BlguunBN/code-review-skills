@@ -52,7 +52,8 @@
     "evidence_references": {"type": "array", "items": {"type": "string"}},
     "limitations": {"type": "array", "items": {"type": "string"}},
     "next_actions": {"type": "array", "items": {"type": "string"}},
-    "tools": {"type": "object"}
+    "tools": {"type": "object"},
+    "v5_readiness": {"type": "object"}
   },
   "allOf": [
     {

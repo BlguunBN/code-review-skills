@@ -17,6 +17,8 @@ by a matching successful receipt — prose claims never earn ``dynamic``).
 Stdlib only. Requires Python 3.11+.
 """
 
+import re
+
 _AUTHORIZATION_DECISIONS = frozenset({
     "allowed", "allow", "approved", "denied", "deny", "rejected",
 })
@@ -117,6 +119,14 @@ def _decide(finding, challenge, requirement) -> str:
         challenge_model = _canonical_model(challenge.get("model"), requirement)
         if finding_model is None or challenge_model is None or finding_model == challenge_model:
             return "unresolved"
+        families = requirement.get("model_families")
+        if isinstance(families, dict):
+            normalized = {str(key).strip().lower(): value for key, value in families.items()
+                          if isinstance(key, str) and isinstance(value, str)}
+            first = normalized.get(finding_model.strip().lower())
+            second = normalized.get(challenge_model.strip().lower())
+            if first and second and first.strip().lower() == second.strip().lower():
+                return "unresolved"
     decision = challenge.get("decision") or challenge.get("verdict") or challenge.get("outcome")
     if decision not in ("supported", "disputed"):
         return "unresolved"
@@ -152,7 +162,67 @@ def _decide(finding, challenge, requirement) -> str:
         return "unresolved"
     if _occurrences_conflict(finding, challenge):
         return "unresolved"
+    if requirement.get("require_source_investigation") is True:
+        if not _independent_source_investigation(challenge, finding):
+            return "unresolved"
     return decision
+
+
+def _valid_investigation_path(path):
+    if (not isinstance(path, str) or not path or "\0" in path or "\\" in path
+            or path.startswith("/") or re.match(r"^[A-Za-z]:", path)):
+        return False
+    parts = path.split("/")
+    return all(part not in ("", ".", "..") for part in parts)
+
+
+def _parse_investigation_location(entry):
+    path = line = None
+    if isinstance(entry, str):
+        raw = entry.strip()
+        if ":" not in raw:
+            return None, None
+        head, _, tail = raw.rpartition(":")
+        if not re.fullmatch(r"[1-9][0-9]*", tail):
+            return None, None
+        path, line = head, int(tail)
+    elif isinstance(entry, dict):
+        path = _text(entry.get("path")) or _text(entry.get("file"))
+        raw_line = entry.get("line")
+        if raw_line is not None:
+            if type(raw_line) is not int or raw_line < 1:
+                return None, None
+            line = raw_line
+        lines = entry.get("lines")
+        if lines is not None:
+            if (not isinstance(lines, list) or not lines
+                    or any(type(value) is not int or value < 1 for value in lines)):
+                return None, None
+            if line is None:
+                line = lines[0]
+        if line is None:
+            return None, None
+    else:
+        return None, None
+    if not _valid_investigation_path(path):
+        return None, None
+    return path, line
+
+
+def _independent_source_investigation(challenge, finding):
+    entries = challenge.get("source_investigation")
+    if not isinstance(entries, list) or not entries:
+        return False
+    finding_path = _text(finding.get("path"))
+    finding_line = finding.get("line")
+    distinct = False
+    for entry in entries:
+        path, line = _parse_investigation_location(entry)
+        if path is None:
+            return False
+        if path != finding_path or line != finding_line:
+            distinct = True
+    return distinct
 
 
 def _list_names(value):

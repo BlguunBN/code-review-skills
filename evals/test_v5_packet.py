@@ -17,7 +17,7 @@ sys.path.insert(0, str(SCRIPTS))
 
 import review_workspace
 from impact import analyze
-from review_context import pack, receipt
+from review_context import pack, pack_with_stats, receipt
 
 
 @contextmanager
@@ -222,6 +222,70 @@ class PacketTests(unittest.TestCase):
         packet = json.loads(pack(plan, graph, analysis, None, []))
         self.assertEqual(packet["edges"], [])
         self.assertIn("edge-invalid", omission_reasons(packet))
+
+    def test_packet_stats_and_graph_coverage_are_deterministic(self):
+        with packet_fixture() as fx:
+            raw, stats = pack_with_stats(*fx["args"], limit=32768)
+            self.assertEqual(stats["bytes"], len(raw))
+            self.assertTrue(stats["token_estimate"])
+            self.assertEqual(stats["estimated_tokens"], (len(raw) + 3) // 4)
+            self.assertTrue(stats["excerpts"] >= 1)
+            self.assertTrue(stats["edges"] >= 1)
+            self.assertFalse(stats["graph_coverage"]["qualified"])
+            self.assertEqual(raw, pack_with_stats(*fx["args"], limit=32768)[0])
+            graph = copy.deepcopy(fx["graph"])
+            graph["coverage"] = {"status": "complete", "qualified": True,
+                                 "contract_version": "9.9.9",
+                                 "languages": ["typescript", "sql"]}
+            raw2, stats2 = pack_with_stats(fx["plan"], graph, fx["analysis"],
+                                           fx["source"], fx["allow"])
+            self.assertTrue(stats2["graph_coverage"]["qualified"])
+            self.assertEqual(stats2["graph_coverage"]["languages"], ["sql", "typescript"])
+            packet2 = json.loads(raw2)
+            self.assertTrue(packet2["graph_coverage"]["qualified"])
+
+    def test_context_relevance_matches_ground_truth_fixture(self):
+        truth = json.loads((ROOT / "evals/fixtures/v5-impact-truth.json").read_text(encoding="utf-8"))
+        guard = next(case for case in truth["cases"]
+                     if case["id"] == "ts-removed-authorization-guard")
+        with packet_fixture() as fx:
+            packet = json.loads(pack(*fx["args"], limit=32768))
+            excerpt_paths = {item["path"] for item in packet["excerpts"]}
+            edge_paths = {edge["from_path"] for edge in packet["edges"]}
+            included = {path for path in guard["expected_affected_paths"]
+                        if path in excerpt_paths or path in edge_paths}
+            self.assertIn("src/guard.ts", included)
+            self.assertIn("src/callers.ts", included)
+            self.assertIn("src/data.ts", included)
+            edge_kinds = {edge["kind"] for edge in packet["edges"]}
+            for kind in guard["expected_edge_kinds"]:
+                self.assertIn(kind, edge_kinds)
+            reasons = omission_reasons(packet)
+            for reason in guard["required_omissions"]:
+                self.assertIn(reason, reasons)
+
+    def test_graph_coverage_fallback_is_explicit_in_impact_and_packet(self):
+        from impact import analyze
+        with packet_fixture() as fx:
+            empty = {"status": "unavailable", "version": None, "generation": None,
+                     "inventory_sha256": None, "edges": [], "omissions": [{"reason": "disabled"}]}
+            analysis = analyze(fx["plan"], fx["source"], empty)
+            self.assertEqual(analysis["graph_coverage"]["status"], "unavailable")
+            self.assertFalse(analysis["graph_coverage"]["qualified"])
+            self.assertIn("graph-unavailable", analysis["omissions"])
+            partial = copy.deepcopy(fx["graph"])
+            partial["status"] = "partial"
+            partial["coverage"] = {"status": "partial", "qualified": False,
+                                   "contract_version": "9.9.9", "languages": ["typescript"]}
+            analysis2 = analyze(fx["plan"], fx["source"], partial)
+            self.assertEqual(analysis2["graph_coverage"]["status"], "partial")
+            self.assertFalse(analysis2["graph_coverage"]["qualified"])
+            self.assertIn("graph-partial", analysis2["omissions"])
+            complete = copy.deepcopy(fx["graph"])
+            complete["coverage"] = {"status": "complete", "qualified": True,
+                                    "contract_version": "9.9.9", "languages": ["typescript"]}
+            analysis3 = analyze(fx["plan"], fx["source"], complete)
+            self.assertTrue(analysis3["graph_coverage"]["qualified"])
 
     def test_receipt_hashes_packet(self):
         self.assertEqual(receipt({"generation": "g1"}, b"abc"),

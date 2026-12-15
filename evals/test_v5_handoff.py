@@ -103,6 +103,21 @@ class PreviewTests(unittest.TestCase):
             result = preview_run(fx, complete, v5_config(graph="required"))
             self.assertEqual(result["status"], "complete")
 
+    def test_preview_exposes_graph_coverage_and_packet_stats(self):
+        complete = {"status": "complete", "version": "9.9.9", "generation": "gen-1",
+                    "edges": [], "omissions": [],
+                    "coverage": {"status": "complete", "qualified": True,
+                                 "contract_version": "9.9.9",
+                                 "languages": ["typescript"]}}
+        with packet_fixture() as fx:
+            result = preview_run(fx, complete, v5_config(graph="required"))
+            info = result["info"]
+            self.assertTrue(info["graph_coverage"]["qualified"])
+            self.assertEqual(info["graph_coverage"]["languages"], ["typescript"])
+            self.assertGreater(info["packet_stats"]["bytes"], 0)
+            self.assertEqual(info["packet_stats"]["graph_coverage"]["status"], "complete")
+            self.assertIn("graph_coverage", info["packet_stats"])
+
     def test_missing_packet_detected(self):
         with packet_fixture() as fx:
             result = preview_run(fx, UNAVAILABLE_GRAPH, v5_config())

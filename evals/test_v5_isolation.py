@@ -4,12 +4,16 @@ Fake-backend cross-platform tests: synthetic canaries, disposable fixtures,
 controlled fake invoker only. No real containers are started.
 """
 import base64
+import binascii
+import hashlib
 import json
+import platform
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -50,10 +54,25 @@ def _scratch(argv):
     return None
 
 
+IMAGE_CONFIG = {"Id": "registry.local/reviewgate@sha256:" + "a" * 64,
+                "Config": {"User": "1000", "Entrypoint": ["/opt/reviewgate/run"],
+                           "WorkingDir": "/candidate"}}
+ENTRYPOINT_HASHES = {"capture": "c" * 64, "execute": "d" * 64}
+
+
 def valid_policy():
+    config_digest = hashlib.sha256(
+        json.dumps(IMAGE_CONFIG, sort_keys=True, separators=(",", ":"),
+                   ensure_ascii=True).encode("utf-8")).hexdigest()
     policy = {
         "runtime": sys.executable,
-        "image": "registry.local/reviewgate@sha256:" + "a" * 64,
+        "runtime_sha256": hashlib.sha256(Path(sys.executable).read_bytes()).hexdigest(),
+        "runtime_version": platform.python_version(),
+        "image": IMAGE_CONFIG["Id"],
+        "image_config_sha256": config_digest,
+        "entrypoint_sha256": dict(ENTRYPOINT_HASHES),
+        "mount_roots": {"bundle": "/operator", "tools": ["/opt/tools"],
+                        "scratch": tempfile.gettempdir()},
         "uid": 1000,
         "limits": {"memory": "1g", "cpus": "2", "pids": 128},
         "entrypoints": {"capture": "/opt/reviewgate/capture",
@@ -95,6 +114,15 @@ def _proof_for(expected):
 
 
 def default_handler(name, argv):
+    if len(argv) > 1 and argv[1] == "image" and "inspect" in argv:
+        return {"exit_code": 0, "stdout": json.dumps([IMAGE_CONFIG]).encode("utf-8"),
+                "stderr": b"", "seconds": 0.1, "error": None}
+    if any("sha256sum" in str(part) for part in argv):
+        paths = {"/opt/reviewgate/capture": ENTRYPOINT_HASHES["capture"],
+                 "/opt/reviewgate/run": ENTRYPOINT_HASHES["execute"]}
+        text = "".join(f"{digest}  {path}\n" for path, digest in paths.items())
+        return {"exit_code": 0, "stdout": text.encode("utf-8"), "stderr": b"",
+                "seconds": 0.1, "error": None}
     if name.startswith("qualify-graph"):
         return _result(0, [("log", b"graph-ok"), ("final", b"")])
     if name.startswith("qualify-terminate"):
@@ -104,7 +132,7 @@ def default_handler(name, argv):
         return _result(0, [("log", b"evidence-probe-ran"), ("final", b"")])
     if name.startswith("database-policy-tests"):
         scratch = _scratch(argv)
-        spec = json.loads((scratch / "db-job.json").read_text(encoding="utf-8"))
+        spec = json.loads((scratch.parent / "db-job.json").read_text(encoding="utf-8"))
         proof = _proof_for(spec["expected"])
         proof_bytes = json.dumps(proof, sort_keys=True).encode("utf-8")
         frames = [
@@ -246,7 +274,7 @@ class QualifyTests(unittest.TestCase):
     def test_evidence_marker_deleted_fails_not_raises(self):
         def handler(name, argv):
             if name.startswith("qualify-evidence"):
-                (_scratch(argv) / "evidence-marker.txt").unlink(missing_ok=True)
+                Path(argv[-1]).unlink(missing_ok=True)
                 return _result(0, [("log", b"ran"), ("final", b"")])
             return default_handler(name, argv)
 
@@ -283,8 +311,7 @@ class QualifyTests(unittest.TestCase):
     def test_evidence_marker_changed_fails(self):
         def handler(name, argv):
             if name.startswith("qualify-evidence"):
-                scratch = _scratch(argv)
-                (scratch / "evidence-marker.txt").write_bytes(b"tampered")
+                Path(argv[-1]).write_bytes(b"tampered")
                 return _result(1, [("log", b"denied"), ("final", b"")])
             return default_handler(name, argv)
 
@@ -294,6 +321,43 @@ class QualifyTests(unittest.TestCase):
         self.assertEqual(result["status"], "failed")
         self.assertEqual(result["checks"]["evidence"], "failed")
 
+
+
+    def test_credential_chunk_split_canary_fails(self):
+        def writer(scratch):
+            (scratch / "split.dat").write_bytes(
+                b"x" * (65536 - 3) + SENTINEL + b"tail")
+        result = check_v5_isolation.qualify(
+            valid_policy(), invoker=make_invoker(_credential_handler(writer)),
+            cleanup_check=lambda name: True)
+        self.assertEqual(result["checks"]["credential"], "failed")
+
+    def test_credential_symlink_in_scratch_fails_closed(self):
+        def writer(scratch):
+            link = scratch / "loop"
+            try:
+                link.symlink_to(scratch, target_is_directory=True)
+            except (OSError, NotImplementedError):
+                raise unittest.SkipTest("symlink creation unavailable")
+        result = check_v5_isolation.qualify(
+            valid_policy(), invoker=make_invoker(_credential_handler(writer)),
+            cleanup_check=lambda name: True)
+        self.assertEqual(result["checks"]["credential"], "failed")
+
+    def test_entrypoint_tamper_fails_qualification(self):
+        def handler(name, argv):
+            if any("sha256sum" in str(part) for part in argv):
+                paths = {"/opt/reviewgate/capture": "c" * 64,
+                         "/opt/reviewgate/run": "0" * 64}
+                text = "".join(f"{digest}  {path}\n" for path, digest in paths.items())
+                return {"exit_code": 0, "stdout": text.encode("utf-8"), "stderr": b"",
+                        "seconds": 0.1, "error": None}
+            return default_handler(name, argv)
+        result = check_v5_isolation.qualify(
+            valid_policy(), invoker=make_invoker(handler),
+            cleanup_check=lambda name: True)
+        self.assertEqual(result["checks"]["entrypoints"], "failed")
+        self.assertFalse(result["qualified"])
 
 class DatabaseLaneTests(unittest.TestCase):
     def test_database_lane_qualified_with_negative_control(self):
@@ -393,6 +457,93 @@ class CliTests(unittest.TestCase):
         payload = json.loads(result.stdout)
         self.assertEqual(payload["status"], "unavailable")
 
+
+
+
+def _credential_handler(writer):
+    def handler(name, argv):
+        if name.startswith("qualify-credential"):
+            writer(_scratch(argv))
+            return _result(1, [("log", b"denied"), ("final", b"")])
+        return default_handler(name, argv)
+    return handler
+
+
+class ExtendedQualificationTests(unittest.TestCase):
+    def test_credential_leak_over_one_mib_fails(self):
+        def writer(scratch):
+            (scratch / "big.bin").write_bytes(b"x" * (1024 * 1024 + 64) + SENTINEL)
+        result = check_v5_isolation.qualify(
+            valid_policy(), invoker=make_invoker(_credential_handler(writer)),
+            cleanup_check=lambda name: True)
+        self.assertEqual(result["checks"]["credential"], "failed")
+        self.assertEqual(result["status"], "failed")
+
+    def test_credential_base64_and_hex_leaks_fail(self):
+        for payload in (base64.b64encode(SENTINEL), base64.b64encode(b"X" + SENTINEL),
+                        base64.urlsafe_b64encode(b"XY" + SENTINEL),
+                        base64.b32encode(b"XXY" + SENTINEL), binascii.hexlify(SENTINEL)):
+            def writer(scratch, data=payload):
+                (scratch / "encoded.dat").write_bytes(b"prefix" + data + b"suffix")
+            result = check_v5_isolation.qualify(
+                valid_policy(), invoker=make_invoker(_credential_handler(writer)),
+                cleanup_check=lambda name: True)
+            with self.subTest(payload=payload):
+                self.assertEqual(result["checks"]["credential"], "failed")
+
+    def test_credential_scan_cap_fails_closed(self):
+        def writer(scratch):
+            (scratch / "safe.bin").write_bytes(b"no canary here" * 20)
+        with mock.patch.object(check_v5_isolation, "SCAN_CAP", 16):
+            result = check_v5_isolation.qualify(
+                valid_policy(), invoker=make_invoker(_credential_handler(writer)),
+                cleanup_check=lambda name: True)
+        self.assertEqual(result["checks"]["credential"], "failed")
+
+    def test_runtime_and_image_provenance_failures_mark_unqualified(self):
+        bad_runtime = valid_policy()
+        bad_runtime["runtime_version"] = "0.0.0-nonexistent"
+        result = check_v5_isolation.qualify(
+            bad_runtime, invoker=make_invoker(default_handler),
+            cleanup_check=lambda name: True)
+        self.assertEqual(result["checks"]["runtime_provenance"], "failed")
+        self.assertFalse(result["qualified"])
+        bad_image = valid_policy()
+        bad_image["image_config_sha256"] = "0" * 64
+        result = check_v5_isolation.qualify(
+            bad_image, invoker=make_invoker(default_handler),
+            cleanup_check=lambda name: True)
+        self.assertEqual(result["checks"]["image_provenance"], "failed")
+        self.assertFalse(result["qualified"])
+
+    def test_qualification_output_has_platform_and_provenance_metadata(self):
+        result = check_v5_isolation.qualify(
+            valid_policy(), invoker=make_invoker(default_handler),
+            cleanup_check=lambda name: True)
+        for key in ("platform", "runtime_path", "runtime_version", "image_ref",
+                    "policy_sha256", "qualified_at"):
+            self.assertIn(key, result)
+        self.assertEqual(len(result["policy_sha256"]), 64)
+        self.assertTrue(result["runtime_provenance"]["qualified"])
+        self.assertTrue(result["image_provenance"]["qualified"])
+
+    def test_default_cleanup_requires_empty_positive_listing(self):
+        from types import SimpleNamespace
+        policy = valid_policy()
+        cleanup = check_v5_isolation._default_cleanup(policy)
+        with mock.patch.object(check_v5_isolation.subprocess, "run",
+                               return_value=SimpleNamespace(returncode=0, stdout=b"",
+                                                            stderr=b"")):
+            self.assertTrue(cleanup("reviewgate-job"))
+        with mock.patch.object(check_v5_isolation.subprocess, "run",
+                               return_value=SimpleNamespace(returncode=0,
+                                                            stdout=b"reviewgate-job\n",
+                                                            stderr=b"")):
+            self.assertFalse(cleanup("reviewgate-job"))
+        with mock.patch.object(check_v5_isolation.subprocess, "run",
+                               return_value=SimpleNamespace(returncode=1, stdout=b"",
+                                                            stderr=b"err")):
+            self.assertFalse(cleanup("reviewgate-job"))
 
 if __name__ == "__main__":
     unittest.main()

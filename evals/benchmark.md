@@ -62,13 +62,13 @@ Run: python evals/v5_metrics.py /private/trial --arm full --seed 17
 
 The command reads the frozen A3 trial, the complete assignment ledger, A4 raw adjudication decisions, and the operator key. The key envelope is {"schema_version":1,"inventory":[...]}. Each inventory row has id, family, split, and nullable truth; rows are sorted by id. Its compact sorted-key JSON SHA-256 must equal trial.json.source_inventory_sha256. The ledger and labels must each contain exactly one row for every inventory case and each of plain, context, and full. Each measured ledger row carries its arm identity and prompt_sha256 receipt; both must equal the frozen identity and prompt hash for that arm in trial.json. Offline fixtures have no prompt receipt and stay incomparable. Labels are rows of {"case_id":"<case-id>","arm":"<arm>","decisions":[...]}. The scorer calls A4 classify() on each decision list and joins the resulting counts by case and arm. Missing or extra cases, repeated assignments, a changed key digest, unresolved adjudications, or incomparable pairs cannot produce a quality claim. The output file is create-only.
 
-The summaries are sealed holdout results. development_summaries are descriptive and never support an inferential claim. The scorer reports context-versus-plain and full-versus-plain independently, regardless of which contrast is selected with --arm.
+The summaries are sealed holdout results. development_summaries are descriptive and never support an inferential claim. Packet stats (`pack_with_stats`: byte estimate, excerpts, edges, omissions by reason, dropped items, graph coverage) are deterministic and reported separately from packet identity; benchmark summaries report token usage per arm from ledger receipts and context relevance from the ground-truth fixtures. The scorer reports context-versus-plain and full-versus-plain independently, regardless of which contrast is selected with --arm.
 
 Recall uses all assigned positive cases as its denominator; only completed true-positive detections count in its numerator. Timeouts, errors, incomplete reviews, and missing rows remain zero-detection assigned cases. The primary endpoint is localized completed high and critical detections divided by all assigned high and critical defects. Precision uses all adjudicated unique true and false roots, including claims from partial outputs. Duplicate share counts repeated findings separately. A clean false-block rate uses observed gate outcomes on clean controls; its target is unknown unless every assigned clean control has an observed gate result.
 
 Completion is completed rows divided by assigned rows. Severity and cross-file recall use their assigned strata as denominators; severity recall counts completed true-positive findings whose reported severity matches the operator key. Localization among true positives divides correctly located published detections by accepted true positives. Wall time reports measured p50 and nearest-rank p95 with the measured and assigned row counts. Input tokens, output tokens, combined tokens, and actual cost report measured-row coverage; unknown cost stays unknown and is never estimated from tokens.
 
-Each contrast resamples whole sealed families with replacement 10,000 times using the supplied seed. The 95% percentile interval uses sorted bootstrap values at indices 249 and 9749. A contrast is allowed only with at least ten sealed families, all required strata, exact case/arm coverage, resolved labels, comparable pairs, a positive primary effect, an interval lower bound above zero, and no precision regression. Design point targets are reported separately: critical recall 85%, high recall 80%, precision 85%, localization 90%, cross-file recall 70%, clean false blocks at most 5%, completion 95%, and duplicate share at most 10%. Ten holdout controls cannot establish a population false-block rate below 5%. Do not tune prompts, thresholds, or routing against sealed results.
+Each contrast resamples whole sealed families (initial holdout minimum 30 families; committed catalog supports 30 development + 30 sealed slots) with replacement 10,000 times using the supplied seed. The 95% percentile interval uses sorted bootstrap values at indices 249 and 9749. A contrast is allowed only with at least 30 sealed families, all required strata, exact case/arm coverage, resolved labels, comparable pairs, a positive primary effect, an interval lower bound above zero, and no precision regression. Design point targets are reported separately: critical recall 85%, high recall 80%, precision 85%, localization 90%, cross-file recall 70%, clean false blocks at most 5%, completion 95%, and duplicate share at most 10%. Thirty holdout controls still cannot establish a precise population false-block rate below 5%. Do not tune prompts, thresholds, or routing against sealed results.
 
 This scorer implementation is not itself a measured detection result. Publish actual trial counts, denominators, intervals, missing usage, and limitations before making a quality or competitive claim.
 
@@ -77,11 +77,14 @@ This scorer implementation is not itself a measured detection result. Publish ac
 `python evals/v5_release.py --fixture` emits the synthetic A3 60-row
 ledger (20 cases x plain/context/full arms on identical snapshots) and
 the independent `preview_ready`, `hostile_ready`, `context_claim`, and
-`quality_claim` booleans from `release_status`. `--trial PATH` consumes an
-evidence JSON with `trial_dir` naming a frozen A5 trial directory and
-derives sealed counts, summaries, and both paired contrasts by re-running
-the A5 scorer; fixture rows and incomplete matrices are rejected. A
-fixture pass is never evidence: all live claims stay false until
+`quality_claim` booleans plus explicit labels from `release_status`.
+Fixture output is always `FIXTURE_VALIDATED` with hostile/quality pending,
+never `RELEASE_QUALIFIED`. `--trial PATH` consumes an evidence JSON with
+`trial_dir` naming a frozen A5 trial directory and derives sealed counts,
+summaries, and both paired contrasts by re-running the A5 scorer; fixture
+rows and incomplete matrices are rejected. Only a sealed-trial with all
+gates and no missing reasons emits `RELEASE_QUALIFIED`. A fixture pass is
+never evidence: all live claims stay false until
 sealed-only results, all eight A5 metric targets are present and met,
 required per-backend/per-language qualifications are fresh, a structured
 qualified graph covers the required languages, budget parity holds across

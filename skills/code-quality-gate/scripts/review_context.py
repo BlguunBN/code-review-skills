@@ -190,8 +190,31 @@ def receipt(graph, packet_bytes):
             "packet_sha256": hashlib.sha256(packet_bytes).hexdigest()}
 
 
+def _graph_coverage(graph):
+    status = graph.get("status") if isinstance(graph, dict) else "unavailable"
+    if status not in ("complete", "partial", "unavailable"):
+        status = "unavailable"
+    raw = graph.get("coverage") if isinstance(graph, dict) and isinstance(graph.get("coverage"), dict) else {}
+    languages = raw.get("languages") if isinstance(raw.get("languages"), list) else []
+    if not all(isinstance(item, str) and item.strip() for item in languages):
+        languages = []
+    version = raw.get("contract_version")
+    if not isinstance(version, str) or not version.strip():
+        version = graph.get("version") if isinstance(graph, dict) and isinstance(graph.get("version"), str) else None
+    return {"status": status,
+            "qualified": (status == "complete" and raw.get("status") == "complete"
+                          and raw.get("qualified") is True),
+            "contract_version": version,
+            "languages": sorted(set(item.strip() for item in languages))}
+
+
 def pack(plan, graph, analysis, source, allow, limit=32768):
     """Compile the version 1 packet. Returns canonical UTF-8 bytes of length <= limit."""
+    return pack_with_stats(plan, graph, analysis, source, allow, limit=limit)[0]
+
+
+def pack_with_stats(plan, graph, analysis, source, allow, limit=32768):
+    """Compile the packet and return ``(bytes, deterministic_stats)``."""
     if not isinstance(plan, dict):
         raise ValueError("plan must be a dict")
     for field in ("plan_id", "snapshot_id"):
@@ -335,6 +358,7 @@ def pack(plan, graph, analysis, source, allow, limit=32768):
             "edges": [item["payload"] for item in retained if item["kind"] == "edge"],
             "excerpts": [item["payload"] for item in retained if item["kind"] == "excerpt"],
             "omissions": [{"count": omissions[reason], "reason": reason} for reason in sorted(omissions)],
+            "graph_coverage": _graph_coverage(graph),
         }
         return _canonical(packet)
 
@@ -349,4 +373,18 @@ def pack(plan, graph, analysis, source, allow, limit=32768):
         else:
             omissions[f"dropped:edge:{dropped['path']}"] += 1
         raw = serialize(retained)
-    return raw
+    stats = {
+        "bytes": len(raw),
+        "estimated_tokens": (len(raw) + 3) // 4,
+        "token_estimate": True,
+        "anchors": len(anchors),
+        "excerpts": sum(1 for item in retained if item["kind"] == "excerpt"),
+        "edges": sum(1 for item in retained if item["kind"] == "edge"),
+        "omissions": {reason: omissions[reason] for reason in sorted(omissions)},
+        "dropped_excerpts": sum(count for reason, count in omissions.items()
+                                if reason.startswith("dropped:excerpt:")),
+        "dropped_edges": sum(count for reason, count in omissions.items()
+                             if reason.startswith("dropped:edge:")),
+        "graph_coverage": _graph_coverage(graph),
+    }
+    return raw, stats

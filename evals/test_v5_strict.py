@@ -71,7 +71,10 @@ def valid_state(challenge_decision="supported", with_negative=True):
                                      challenges=[challenge], invariant_records=[record],
                                      receipts=receipts),
     }
-    return {"v5_context": {"sha256": "a" * 64, "status": "complete"},
+    return {"v5_context": {"sha256": "a" * 64, "status": "complete",
+                           "graph_coverage": {"status": "complete", "qualified": True,
+                                              "contract_version": "1",
+                                              "languages": ["typescript"]}},
             "steps": steps}
 
 
@@ -150,9 +153,35 @@ class EvaluateV5Tests(unittest.TestCase):
 
     def test_graph_production_status_shape_passes(self):
         state = valid_state()
-        state["v5_context"] = {"sha256": "a" * 64, "status": "complete", "mode": "DEEP", "omissions": []}
+        state["v5_context"] = {"sha256": "a" * 64, "status": "complete", "mode": "DEEP", "omissions": [],
+                               "graph_coverage": {"status": "complete", "qualified": True,
+                                                  "contract_version": "1", "languages": ["typescript"]}}
         result = store.evaluate_v5(make_plan(), state, Path("."))
         self.assertEqual(result["v5-graph"]["status"], "PASS")
+        unqualified = valid_state()
+        unqualified["v5_context"]["graph_coverage"] = {"status": "partial", "qualified": False}
+        result = store.evaluate_v5(make_plan(), unqualified, Path("."))
+        self.assertEqual(result["v5-graph"]["status"], "INCOMPLETE")
+        missing = valid_state()
+        missing["v5_context"] = {"sha256": "a" * 64, "status": "complete", "mode": "DEEP", "omissions": []}
+        result = store.evaluate_v5(make_plan(), missing, Path("."))
+        self.assertEqual(result["v5-graph"]["status"], "INCOMPLETE")
+
+    def test_independent_investigation_plan_requires_source_evidence(self):
+        plan = make_plan(require_source_investigation=True)
+        result = store.evaluate_v5(plan, valid_state(), Path("."))
+        self.assertEqual(result["v5-challenge"]["status"], "INCOMPLETE")
+        state = valid_state()
+        state["steps"]["review:challenger"]["data"]["challenges"][0]["source_investigation"] = [
+            {"path": "src/b.ts", "line": 3}]
+        result = store.evaluate_v5(plan, state, Path("."))
+        self.assertEqual(result["v5-challenge"]["status"], "PASS")
+
+    def test_distinct_model_aliases_same_family_incomplete(self):
+        plan = make_plan(canonical_models={"m1": "real-a", "m2": "real-b"},
+                         model_families={"real-a": "family-1", "real-b": "family-1"})
+        result = store.evaluate_v5(plan, valid_state(), Path("."))
+        self.assertEqual(result["v5-distinct-model"]["status"], "INCOMPLETE")
 
     def test_manifest_entry_binds_nested_data_findings(self):
         step_a = v5_step("review:primary", "primary", "m1", "sess-a", [])

@@ -188,10 +188,20 @@ def bounded_invoke(argv, cwd, timeout, scratch=None, worker=None):
             "seconds": round(time.monotonic() - started, 3), "error": error}
 
 
-def _unavailable(reason, version=None, *, inventory_sha256=None, omissions=None):
+def _coverage(status, version=None, *, qualified=False, languages=None, omissions_count=0):
+    return {"status": status, "qualified": bool(qualified),
+            "contract_version": version, "languages": list(sorted(set(languages or []))),
+            "omissions_count": int(omissions_count)}
+
+
+def _unavailable(reason, version=None, *, inventory_sha256=None, omissions=None,
+                 languages=None):
+    omissions_list = list(omissions or []) + [{"reason": str(reason)}]
     return {"status": "unavailable", "version": version, "generation": None,
             "inventory_sha256": inventory_sha256, "edges": [],
-            "omissions": list(omissions or []) + [{"reason": str(reason)}]}
+            "omissions": omissions_list,
+            "coverage": _coverage("unavailable", version, languages=languages,
+                                  omissions_count=len(omissions_list))}
 
 
 def _remaining(deadline):
@@ -353,6 +363,10 @@ def _check_capabilities(payload, contract):
     operations = actual.get("operations")
     if not isinstance(operations, list) or not set(contract.get("operations", ())).issubset(operations):
         raise GraphError("required graph operations are unsupported", identity=True)
+    languages = actual.get("languages")
+    if isinstance(languages, list) and all(isinstance(item, str) and item.strip() for item in languages):
+        return [item.strip() for item in languages]
+    return []
 
 
 def _build_generation(invoke, prefix, root, deadline, *, check=None):
@@ -584,6 +598,7 @@ def collect(ctx, invoke=None):
     if not prefix:
         return _unavailable("OpenQodex executable prefix is empty")
     deadline = time.monotonic() + MAX_TOTAL_SECONDS
+    languages = []
     try:
         version_timeout = _remaining(deadline)
         if version_timeout <= 0:
@@ -629,7 +644,7 @@ def collect(ctx, invoke=None):
             try:
                 caps = _invoke(invoke, [*prefix, "graph", "capabilities", "--json", "--cwd", str(candidate)],
                                candidate, deadline, check=lambda: _check_graph_copy(ctx, candidate))
-                _check_capabilities(caps, contract)
+                languages = _check_capabilities(caps, contract)
                 caps_generation = _graph_generation(caps)
                 candidate_generation = _build_generation(
                     invoke, prefix, candidate, deadline, check=lambda: _check_graph_copy(ctx, candidate))
@@ -708,24 +723,38 @@ def collect(ctx, invoke=None):
             except GraphError as error:
                 if error.identity:
                     raise
+                failed = omissions + [{"reason": str(error)}]
                 return {"status": "unavailable", "version": version, "generation": None,
                         "inventory_sha256": candidate_digest, "edges": [],
-                        "omissions": omissions + [{"reason": str(error)}]}
+                        "omissions": failed,
+                        "coverage": _coverage("unavailable", version, languages=languages,
+                                              omissions_count=len(failed))}
             except (ValueError, OSError) as error:
+                failed = omissions + [{"reason": f"verified graph copy failed: {error}"}]
                 return {"status": "unavailable", "version": version, "generation": None,
                         "inventory_sha256": candidate_digest, "edges": [],
-                        "omissions": omissions + [{"reason": f"verified graph copy failed: {error}"}]}
+                        "omissions": failed,
+                        "coverage": _coverage("unavailable", version, languages=languages,
+                                              omissions_count=len(failed))}
 
             # A base generation is used only for old definitions; the public
             # result generation remains the candidate generation.
             result_status = "partial" if omissions else "complete"
             return {"status": result_status, "version": version, "generation": candidate_generation,
                     "inventory_sha256": candidate_digest, "edges": _dedupe_edges(edges),
-                    "omissions": omissions}
+                    "omissions": omissions,
+                    "coverage": _coverage(result_status, version,
+                                          qualified=result_status == "complete",
+                                          languages=languages,
+                                          omissions_count=len(omissions))}
         except GraphError as error:
+            failed = omissions + [{"reason": str(error)}]
             return {"status": "unavailable", "version": version, "generation": None,
                     "inventory_sha256": candidate_digest, "edges": [],
-                    "omissions": omissions + [{"reason": str(error)}]}
+                    "omissions": failed,
+                    "coverage": _coverage("unavailable", version,
+                                          languages=locals().get("languages"),
+                                          omissions_count=len(failed))}
         finally:
             if base_path is not None:
                 discard_copy(ctx, base_path)

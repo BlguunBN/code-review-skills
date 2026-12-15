@@ -60,17 +60,22 @@ class FamiliesTests(unittest.TestCase):
 
         catalog = json.loads((FIXTURES / "v5-families.json").read_text(encoding="utf-8"))
         parts = partition(catalog["families"])
-        self.assertEqual(parts["sealed"], [f"f{i:02}" for i in range(4, 41, 4)])
-        self.assertEqual(set(parts["dev"]) | set(parts["sealed"]), {f"f{i:02}" for i in range(1, 41)})
+        expected_dev = sorted(family for family, split in catalog["families"].items() if split == "dev")
+        expected_sealed = sorted(family for family, split in catalog["families"].items() if split == "sealed")
+        self.assertEqual(parts["dev"], expected_dev)
+        self.assertEqual(parts["sealed"], expected_sealed)
+        self.assertEqual([len(parts[key]) for key in ("dev", "sealed")], [30, 30])
+        self.assertEqual(set(parts["dev"]) | set(parts["sealed"]), set(catalog["families"]))
         self.assertEqual(catalog["pilot"], ["f01", "f02", "f03", "f05"])
-        self.assertEqual(catalog["controls"], {"dev": 30, "sealed": 10})
+        self.assertEqual(catalog["controls"], {"dev": 30, "sealed": 30})
         self.assertEqual(catalog["defects"]["sealed"], {
-            "authorization": 8, "rls": 6, "cross-file": 6, "async": 5,
-            "business": 5, "frontend": 4, "api": 4, "dependency": 2,
+            "authorization": 24, "rls": 18, "cross-file": 18, "async": 15,
+            "business": 15, "frontend": 12, "api": 12, "dependency": 6,
         })
-        self.assertEqual(Counter(catalog["defects"]["dev"]) + Counter(catalog["defects"]["sealed"]), {
-            "authorization": 30, "rls": 25, "cross-file": 25, "async": 20,
-            "business": 20, "frontend": 15, "api": 15, "dependency": 10,
+        combined = Counter(catalog["defects"]["dev"]) + Counter(catalog["defects"]["sealed"])
+        self.assertEqual(dict(combined), {
+            "authorization": 46, "rls": 37, "cross-file": 37, "async": 30,
+            "business": 30, "frontend": 23, "api": 23, "dependency": 14,
         })
 
     def test_rejects_partition_and_patch_overlap_before_writing(self):
@@ -168,12 +173,13 @@ class FamiliesTests(unittest.TestCase):
                 self.assertFalse(output.exists())
 
     def test_rejects_category_over_quota(self):
-        cases = family("f04", "sealed", offset=10)
-        for case in cases[:4]:
-            case["truth"]["category"] = "dependency"
+        cases = family("f04", "sealed", offset=10) + family("f08", "sealed", offset=20)
+        for case in cases:
+            if case["truth"] is not None:
+                case["truth"]["category"] = "dependency"
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "sealed"
-            with self.assertRaises(ValueError):
+            with self.assertRaisesRegex(ValueError, "categor"):
                 compile_set(cases, output, "sealed")
             self.assertFalse(output.exists())
 

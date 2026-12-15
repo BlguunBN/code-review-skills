@@ -6,8 +6,10 @@ operator-supplied evidence only: a fixture pass never supports a live
 claim, sealed results and fresh per-backend/per-language qualifications
 are required, every metric threshold and the paired interval criteria
 must be present, and the full-vs-plain paired contrast is the only
-primary product contrast. ``--fixture`` emits the A3 60-row dry run (20
-cases x plain/context/full identical snapshots, all live claims false),
+primary product contrast. It also emits explicit state labels so fixture,
+preview, hostile-qualification and quality states never read as a generic
+PASS or release qualification. ``--fixture`` emits the A3 60-row dry run
+(20 cases x plain/context/full identical snapshots, all live claims false),
 ``--trial PATH`` evaluates an evidence JSON file that points at a frozen
 A5 trial directory, and ``--live POLICY`` only validates that POLICY
 declares a frozen assignment, a candidate root, and explicit approval —
@@ -72,7 +74,7 @@ def _sealed_complete(evidence):
         return False
     count = sealed.get("count")
     return (sealed.get("complete") is True and sealed.get("sealed_only") is True
-            and type(count) is int and count >= 60)
+            and type(count) is int and count >= 150)
 
 
 def _qualification_pairs(entries, *, require_state):
@@ -136,6 +138,15 @@ def _preview_ready(evidence):
     return _is_digest(digest)
 
 
+def _custody_valid(evidence):
+    custody = evidence.get("custody")
+    if not isinstance(custody, dict):
+        return False
+    return (_is_digest(custody.get("sealed_manifest_sha256"))
+            and _is_text(custody.get("operator"))
+            and _is_text(custody.get("environment")))
+
+
 def _paired_positive(paired, key, arm):
     entry = paired.get(key) if isinstance(paired, dict) else None
     if not isinstance(entry, dict):
@@ -174,17 +185,41 @@ def _metric_failures(metrics):
     return failures
 
 
-def release_status(evidence) -> dict:
+def _labels(result, source):
+    labels = []
+    if source == "fixture":
+        labels.append("FIXTURE_VALIDATED")
+    if result["preview_ready"]:
+        labels.append("PREVIEW_READY")
+    labels.append("HOSTILE_QUALIFIED" if result["hostile_ready"] else
+                  "HOSTILE_QUALIFICATION_PENDING")
+    labels.append("CONTEXT_ESTABLISHED" if result["context_claim"] else
+                  "CONTEXT_NOT_ESTABLISHED")
+    labels.append("QUALITY_ESTABLISHED" if result["quality_claim"] else
+                  "QUALITY_NOT_ESTABLISHED")
+    if result["release_qualified"]:
+        labels.append("RELEASE_QUALIFIED")
+    return labels
+
+
+def release_status(evidence, *, evidence_source="operator-supplied") -> dict:
     """Derive independent claim booleans from operator evidence; never raises."""
+    source = evidence_source if evidence_source in (
+        "fixture", "sealed-trial", "policy-only", "operator-supplied"
+    ) else "operator-supplied"
     try:
-        return _release_status(evidence)
+        result = _release_status(evidence, source)
     except Exception as error:  # noqa: BLE001 - malformed evidence must fail closed
-        return {"preview_ready": False, "hostile_ready": False,
-                "context_claim": False, "quality_claim": False,
-                "missing": [f"invalid-evidence:{type(error).__name__}: {error}"]}
+        result = {"preview_ready": False, "hostile_ready": False,
+                  "context_claim": False, "quality_claim": False,
+                  "release_qualified": False,
+                  "missing": [f"invalid-evidence:{type(error).__name__}: {error}"]}
+    result["evidence_source"] = source
+    result["labels"] = _labels(result, source)
+    return result
 
 
-def _release_status(evidence) -> dict:
+def _release_status(evidence, source) -> dict:
     if not isinstance(evidence, dict):
         evidence = {}
     missing = []
@@ -212,6 +247,10 @@ def _release_status(evidence) -> dict:
     preview_ready = _preview_ready(evidence)
     if not preview_ready:
         missing.append("preview")
+
+    custody_ok = _custody_valid(evidence)
+    if not custody_ok:
+        missing.append("custody")
 
     paired = evidence.get("paired")
     context_positive = _paired_positive(paired, "context_vs_plain", "context")
@@ -241,16 +280,21 @@ def _release_status(evidence) -> dict:
 
     hostile_ready = bool(quals_valid and graph_ok and controls_ok)
     context_claim = bool(sealed and quals_valid and controls_ok and budget_ok and distinct_ok
-                         and context_positive and not context_failures)
+                         and custody_ok and context_positive and not context_failures)
     quality_claim = bool(sealed and quals_valid and graph_ok and controls_ok
                          and budget_ok and full_positive and distinct_ok
-                         and not metric_failures)
+                         and custody_ok and not metric_failures)
 
+    ordered_missing = sorted(set(missing))
+    release_qualified = bool(
+        source == "sealed-trial" and preview_ready and hostile_ready
+        and quality_claim and custody_ok and not ordered_missing)
     return {"preview_ready": preview_ready,
             "hostile_ready": hostile_ready,
             "context_claim": context_claim,
             "quality_claim": quality_claim,
-            "missing": sorted(set(missing))}
+            "release_qualified": release_qualified,
+            "missing": ordered_missing}
 
 
 def fixture_rows():
@@ -271,6 +315,11 @@ def _trial_evidence(data, base_dir):
         root = base_dir / root
     if not root.is_dir():
         raise ValueError("trial_dir is not a directory")
+    try:
+        if root.resolve().is_relative_to(Path.cwd().resolve()):
+            raise ValueError("sealed trial directory must stay outside the candidate repository")
+    except OSError as error:
+        raise ValueError("trial_dir could not be resolved") from error
     manifest = _load_json(root / "trial.json")
     seed = manifest.get("seed") if isinstance(manifest, dict) else None
     if type(seed) is not int or seed < 0:
@@ -283,10 +332,11 @@ def _trial_evidence(data, base_dir):
     summary = v5_metrics.score_trial(root, "full", seed)
     if summary.get("sealed_claims_only") is not True:
         raise ValueError("trial summary must be sealed-claims-only")
-    sealed_count = summary["summaries"]["full"]["assigned"] * len(_ARMS)
+    sealed_cases = summary["summaries"]["full"]["assigned"]
+    sealed_rows = sealed_cases * len(_ARMS)
     evidence = {
-        "sealed_results": {"complete": sealed_count >= 60, "count": sealed_count,
-                           "sealed_only": True},
+        "sealed_results": {"complete": sealed_cases >= 150, "count": sealed_cases,
+                           "rows": sealed_rows, "sealed_only": True},
         "paired": {
             "context_vs_plain": summary["contrasts"]["context"],
             "full_vs_plain": summary["contrasts"]["full"],
@@ -294,12 +344,16 @@ def _trial_evidence(data, base_dir):
         "metrics": summary["summaries"]["full"],
         "context_metrics": summary["summaries"]["context"],
     }
-    for key in ("preview", "required_qualifications", "qualifications", "graph",
+    for key in ("preview", "custody", "required_qualifications", "qualifications", "graph",
                 "controls_available", "budget_parity", "profile_requires_distinct_model",
                 "distinct_model_trial"):
         if key in data:
             evidence[key] = data[key]
-    return evidence, sealed_count
+    custody = evidence.get("custody")
+    if (not isinstance(custody, dict)
+            or custody.get("sealed_manifest_sha256") != summary.get("source_inventory_sha256")):
+        raise ValueError("custody sealed manifest digest does not match frozen trial inventory")
+    return evidence, sealed_rows
 
 
 def _main(argv=None) -> int:
@@ -313,14 +367,17 @@ def _main(argv=None) -> int:
     try:
         if args.fixture:
             print(json.dumps({"rows": fixture_rows(),
-                              "claims": release_status({"fixture_pass": True})},
+                              "claims": release_status({"fixture_pass": True},
+                                                       evidence_source="fixture")},
                              indent=2, sort_keys=True))
             return 0
         if args.trial:
             path = Path(args.trial)
             evidence, sealed_count = _trial_evidence(_load_json(path), path.parent)
             print(json.dumps({"rows": sealed_count,
-                              "claims": release_status(evidence)}, indent=2, sort_keys=True))
+                              "claims": release_status(evidence,
+                                                       evidence_source="sealed-trial")},
+                             indent=2, sort_keys=True))
             return 0
         path = Path(args.live)
         policy = _load_json(path)
@@ -337,8 +394,10 @@ def _main(argv=None) -> int:
             raise ValueError("live POLICY requires a candidate_root")
         if policy.get("approved") is not True:
             raise ValueError("live POLICY requires approved: true")
-        claims = release_status({"fixture_pass": False})
+        claims = release_status({"fixture_pass": False}, evidence_source="policy-only")
         claims["missing"] = sorted(set(claims["missing"]) | {"live-run-not-executed"})
+        claims["release_qualified"] = False
+        claims["labels"] = _labels(claims, "policy-only")
         print(json.dumps({"claims": claims}, indent=2, sort_keys=True))
         return 0
     except (ValueError, OSError, json.JSONDecodeError) as error:

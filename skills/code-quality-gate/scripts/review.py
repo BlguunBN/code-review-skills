@@ -170,11 +170,13 @@ def dispatch(args):
         return do_handoff(args)
     if command == "history":
         import history as _history
+        repo_id = args.repo_id.strip() if isinstance(args.repo_id, str) else args.repo_id
         if args.index_run:
             _history.index_run(Path(args.db), Path(args.index_run), args.repo_id)
-            say(json.dumps(_history.recent(Path(args.db), args.repo_id.strip() if isinstance(args.repo_id, str) else args.repo_id, args.limit), indent=2))
+        if getattr(args, "metrics", False):
+            say(json.dumps(_history.metrics_summary(Path(args.db), repo_id), indent=2))
         else:
-            say(json.dumps(_history.recent(Path(args.db), args.repo_id.strip() if isinstance(args.repo_id, str) else args.repo_id, args.limit), indent=2))
+            say(json.dumps(_history.recent(Path(args.db), repo_id, args.limit), indent=2))
         return 0
     if command == "verify":
         argv = [sys.executable, str(VERIFIER), "verify", "--repo", str(args.repo), *plan_args(args),
@@ -303,7 +305,7 @@ def main():
     fin.add_argument("--json", action="store_true")
     rep_cmd = commands.add_parser("report")
     rep_cmd.add_argument("--run-dir", required=True)
-    rep_cmd.add_argument("--format", choices=("md", "json"), default="md")
+    rep_cmd.add_argument("--format", choices=("md", "json", "sarif"), default="md")
     rep_cmd.add_argument("--out")
     rep_cmd.add_argument("--json", action="store_true")
     hist = commands.add_parser("history")
@@ -311,6 +313,7 @@ def main():
     hist.add_argument("--repo-id", required=True)
     hist.add_argument("--index-run")
     hist.add_argument("--limit", type=int, default=20)
+    hist.add_argument("--metrics", action="store_true")
     args = parser.parse_args()
     store.QUIET = bool(getattr(args, "json", False))
     store.ENVELOPE_DONE = False

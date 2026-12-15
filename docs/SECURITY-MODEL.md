@@ -40,6 +40,8 @@ Use a separate external run directory per concurrent job. Resume with the same p
 - Attestation runs cover every declared execution reference.
 - A provenance HMAC is mandatory in strict mode. It binds plan, report, registry, verified runs, issuer, and version to the operator key.
 
+Attestation proves authenticity and consistency under the signing/deployment trust assumptions. It does not prove that a model understood the code, that a graph is complete, that scanner rules are correct, that a test exercised the defect, or that the final verdict is substantively correct.
+
 ## What strict mode does not prove
 
 - HMAC proves authenticity only against whoever holds the key. It does not prove a review happened.
@@ -73,3 +75,23 @@ Before claiming restricted-lane isolation for a deployment, run
 operator policy. It exits `0` only on a complete proof, `1` on a failed
 assertion, and `2` when the policy is unavailable. Qualification is never
 enabled automatically from fixture tests.
+
+Worker policy must pin the runtime binary SHA-256 (`runtime_sha256`),
+expected `runtime_version`, image digest, image inspect config digest
+(`image_config_sha256`), entrypoint binary digests (`entrypoint_sha256`),
+and operator-approved `mount_roots`. Jobs may only mount the verified
+bundle, approved tool paths, a scratch directory under the approved root,
+and explicit operator-approved read-only mounts; arbitrary job or
+candidate mount sources are rejected before invocation. Runtime hashing
+and version checks fail closed, and every execution records provenance
+and `cleanup_verified` in its result. Cleanup must be confirmed by a
+positive runtime list query showing the container name is absent.
+
+The isolation probe scans complete scratch trees in bounded streaming
+(raw, base64 and hex canary forms) and fails closed when the scan cap,
+links, or unreadable entries prevent a complete scan. Pinning the runtime
+client and image provenance does not prove the container daemon, host
+kernel, or supply chain is uncompromised; those remain deployment trust
+assumptions. Live Linux and Windows Docker qualification evidence is
+still required before any `hostile_ready` claim and is not fabricated
+from argv inspection.

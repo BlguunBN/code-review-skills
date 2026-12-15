@@ -88,18 +88,27 @@ localization 90%, cross-file recall 70%, clean false blocks at most 5%,
 completion 95%) use the A5 summary metric names and are targets, not
 measured results. `preview_ready`, `hostile_ready`, `context_claim`, and
 `quality_claim` stay independent booleans; fixture success alone never
-sets them. `preview_ready` requires complete preview status and a 64-hex
-packet digest. `hostile_ready` requires fresh qualifications for every
-required backend/language pair, a structured qualified graph covering the
-required languages, and available controls. `context_claim` and
-`quality_claim` require sealed-only results, all eight finite metrics in
-range, the paired contrast (`claim_allowed`, positive effect, 95% interval
-lower bound above zero, no precision regression), fresh required
-qualifications, budget parity across arms, and an explicit distinct-model
-profile satisfied by the trial when required; `quality_claim` additionally
-requires the structured graph. `context_claim` uses the context-arm summary
-and context-versus-plain contrast; `quality_claim` uses the full-arm summary
-and full-versus-plain contrast. Missing or stale qualifications, missing
+sets them. Output also carries explicit state labels
+(`FIXTURE_VALIDATED`, `PREVIEW_READY`, `HOSTILE_QUALIFIED`/
+`HOSTILE_QUALIFICATION_PENDING`, `CONTEXT_ESTABLISHED`/
+`CONTEXT_NOT_ESTABLISHED`, `QUALITY_ESTABLISHED`/
+`QUALITY_NOT_ESTABLISHED`, `RELEASE_QUALIFIED`) and `evidence_source`
+(`fixture`, `sealed-trial`, `policy-only`, `operator-supplied`).
+`RELEASE_QUALIFIED` is true only from an operator-supplied sealed-trial
+with all gates and no missing reasons; `release_status` alone validates
+operator evidence and is not an authenticated evidence source.
+`preview_ready` requires complete preview status and a 64-hex packet
+digest. `hostile_ready` requires fresh qualifications for every required
+backend/language pair, a structured qualified graph covering the required
+languages, and available controls. `context_claim` and `quality_claim`
+require sealed-only results, all eight finite metrics in range, the paired
+contrast (`claim_allowed`, positive effect, 95% interval lower bound above
+zero, no precision regression), fresh required qualifications, budget
+parity across arms, and an explicit distinct-model profile satisfied by the
+trial when required; `quality_claim` additionally requires the structured
+graph. `context_claim` uses the context-arm summary and
+context-versus-plain contrast; `quality_claim` uses the full-arm summary and
+full-versus-plain contrast. Missing or stale qualifications, missing
 metrics, incomplete preview evidence, and uncovered graph languages are
 reported as missing reasons, never upgraded to claims. Benchmark
 provenance stays operator-only (sealed scorer, private trial/labels/key);

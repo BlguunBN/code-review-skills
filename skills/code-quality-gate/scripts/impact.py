@@ -308,13 +308,35 @@ def analyze(plan, source, graph=None):
             base_ok = False
 
     graph_edges = []
+    graph_coverage = {"status": "unavailable", "qualified": False,
+                      "contract_version": None, "languages": []}
     if not isinstance(graph, dict):
         omissions.append("graph-unavailable")
     else:
         graph_edges = [edge for edge in (graph.get("edges") or []) if isinstance(edge, dict)]
-        if graph.get("status") == "unavailable":
+        graph_status = graph.get("status")
+        if graph_status not in ("complete", "partial", "unavailable"):
+            graph_status = "unavailable"
+        raw_coverage = graph.get("coverage") if isinstance(graph.get("coverage"), dict) else {}
+        graph_languages = raw_coverage.get("languages")
+        if (not isinstance(graph_languages, list)
+                or not all(isinstance(item, str) and item.strip() for item in graph_languages)):
+            graph_languages = []
+        else:
+            graph_languages = [item.strip() for item in graph_languages]
+        graph_version = raw_coverage.get("contract_version")
+        if not isinstance(graph_version, str) or not graph_version.strip():
+            graph_version = graph.get("version") if isinstance(graph.get("version"), str) else None
+        graph_coverage = {
+            "status": graph_status,
+            "qualified": (graph_status == "complete" and raw_coverage.get("status") == "complete"
+                          and raw_coverage.get("qualified") is True),
+            "contract_version": graph_version,
+            "languages": sorted(set(graph_languages)),
+        }
+        if graph_status == "unavailable":
             omissions.append("graph-unavailable")
-        elif graph.get("status") == "partial":
+        elif graph_status == "partial":
             omissions.append("graph-partial")
 
     hunks = []
@@ -413,4 +435,5 @@ def analyze(plan, source, graph=None):
         "hunks": hunks,
         "omissions": omissions,
         "affected_edges": affected,
+        "graph_coverage": graph_coverage,
     }

@@ -114,6 +114,31 @@ class DecideTests(unittest.TestCase):
         review = make_challenge(finding, reviewer="alice")
         self.assertEqual(challenge.decide(finding, review, requirement()), "unresolved")
 
+    def test_source_investigation_required_for_independent_evidence(self):
+        finding = make_finding()
+        policy = requirement(require_source_investigation=True)
+        self.assertEqual(challenge.decide(finding, make_challenge(finding), policy), "unresolved")
+        copied = make_challenge(finding, source_investigation=["src/a.ts:12"])
+        self.assertEqual(challenge.decide(finding, copied, policy), "unresolved")
+        independent = make_challenge(finding, source_investigation=[
+            {"path": "src/a.ts", "line": 12},
+            {"path": "src/caller.ts", "line": 4}])
+        self.assertEqual(challenge.decide(finding, independent, policy), "supported")
+        for bad_entry in ("../outside.ts:1", "src/b.ts:0", "src/b.ts:abc",
+                          "C:/secret/x.py:1", "/abs/x.py:1", "src/b.ts",
+                          {"path": "src/b.ts"}, {"path": "src/b.ts", "line": 0},
+                          {"path": "src/b.ts", "lines": []}):
+            with self.subTest(entry=bad_entry):
+                bad = make_challenge(finding, source_investigation=[bad_entry])
+                self.assertEqual(challenge.decide(finding, bad, policy), "unresolved")
+
+    def test_same_model_family_alias_unresolved(self):
+        finding = make_finding(model="alias-a")
+        review = make_challenge(finding, model="alias-b")
+        policy = requirement(canonical_models={"alias-a": "real-a", "alias-b": "real-b"},
+                             model_families={"real-a": "family-1", "real-b": "family-1"})
+        self.assertEqual(challenge.decide(finding, review, policy), "unresolved")
+
     def test_malformed_inputs_unresolved_never_raises(self):
         finding = make_finding()
         for bad_finding, bad_challenge in [

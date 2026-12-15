@@ -54,6 +54,8 @@ def valid_evidence(**overrides):
         "fixture_pass": False,
         "sealed_results": {"complete": True, "count": 150, "sealed_only": True},
         "preview": {"status": "complete", "packet_sha256": "a" * 64},
+        "custody": {"sealed_manifest_sha256": "c" * 64, "operator": "operator-a",
+                    "environment": "separate-account"},
         "required_qualifications": [
             {"backend": "podman", "language": "python"},
             {"backend": "docker", "language": "typescript"},
@@ -80,7 +82,7 @@ def valid_evidence(**overrides):
 
 def write_trial_dir(root):
     cases = []
-    for family_index in range(10):
+    for family_index in range(30):
         family = f"f{family_index:02d}"
         for slot, severity in enumerate(("critical", "high", "medium", "low", "clean")):
             case_id = f"{family_index * 5 + slot + 1:08x}"
@@ -149,9 +151,13 @@ def write_trial_dir(root):
 
 
 def trial_evidence(root):
+    manifest = json.loads((root / "trial" / "trial.json").read_text(encoding="utf-8"))
+    digest = manifest["source_inventory_sha256"]
     return {
         "trial_dir": "trial",
         "preview": {"status": "complete", "packet_sha256": "b" * 64},
+        "custody": {"sealed_manifest_sha256": digest, "operator": "operator-a",
+                    "environment": "separate-account"},
         "required_qualifications": [
             {"backend": "podman", "language": "python"},
             {"backend": "docker", "language": "typescript"},
@@ -184,7 +190,43 @@ class ReleaseStatusTests(unittest.TestCase):
         self.assertTrue(result["hostile_ready"])
         self.assertTrue(result["context_claim"])
         self.assertTrue(result["quality_claim"])
+        self.assertFalse(result["release_qualified"])
+        self.assertEqual(result["evidence_source"], "operator-supplied")
+        self.assertIn("HOSTILE_QUALIFIED", result["labels"])
+        self.assertIn("QUALITY_ESTABLISHED", result["labels"])
+        self.assertNotIn("RELEASE_QUALIFIED", result["labels"])
         self.assertEqual(result["missing"], [])
+
+    def test_release_qualified_requires_sealed_trial_source(self):
+        result = v5_release.release_status(valid_evidence(), evidence_source="sealed-trial")
+        self.assertTrue(result["release_qualified"])
+        self.assertIn("RELEASE_QUALIFIED", result["labels"])
+        self.assertEqual(result["evidence_source"], "sealed-trial")
+
+        fixture_source = v5_release.release_status(valid_evidence(), evidence_source="fixture")
+        self.assertFalse(fixture_source["release_qualified"])
+        self.assertIn("FIXTURE_VALIDATED", fixture_source["labels"])
+        self.assertNotIn("RELEASE_QUALIFIED", fixture_source["labels"])
+
+    def test_unqualified_labels_are_explicit(self):
+        result = v5_release.release_status({"fixture_pass": True}, evidence_source="fixture")
+        self.assertEqual(
+            [label for label in result["labels"] if label != "CONTEXT_NOT_ESTABLISHED"],
+            ["FIXTURE_VALIDATED", "HOSTILE_QUALIFICATION_PENDING",
+             "QUALITY_NOT_ESTABLISHED"],
+        )
+        self.assertNotIn("PREVIEW_READY", result["labels"])
+        self.assertNotIn("RELEASE_QUALIFIED", result["labels"])
+
+    def test_sealed_count_requires_holdout_scale(self):
+        for count, allowed in ((60, False), (149, False), (150, True)):
+            evidence = valid_evidence(sealed_results={
+                "complete": True, "count": count, "sealed_only": True})
+            result = v5_release.release_status(evidence)
+            with self.subTest(count=count):
+                self.assertEqual(result["quality_claim"], allowed)
+                if not allowed:
+                    self.assertIn("sealed-results", result["missing"])
 
     def test_context_only_success(self):
         evidence = valid_evidence()
@@ -305,6 +347,20 @@ class ReleaseStatusTests(unittest.TestCase):
                 self.assertFalse(result["quality_claim"])
                 self.assertIn("real-graph", result["missing"])
 
+    def test_custody_evidence_required_for_live_claims(self):
+        for custody in (None, {}, {"sealed_manifest_sha256": "short"},
+                        {"sealed_manifest_sha256": "c" * 64, "operator": "", "environment": "x"}):
+            evidence = valid_evidence()
+            if custody is None:
+                evidence.pop("custody", None)
+            else:
+                evidence["custody"] = custody
+            with self.subTest(custody=custody):
+                result = v5_release.release_status(evidence)
+                self.assertFalse(result["context_claim"])
+                self.assertFalse(result["quality_claim"])
+                self.assertIn("custody", result["missing"])
+
     def test_preview_requires_ready_status_and_digest(self):
         for preview in ({"status": "blocked"}, {"status": "complete"},
                         {"status": "complete", "packet_sha256": "short"}):
@@ -372,6 +428,12 @@ class FixtureAndTrialCliTests(unittest.TestCase):
         self.assertFalse(claims["hostile_ready"])
         self.assertFalse(claims["context_claim"])
         self.assertFalse(claims["preview_ready"])
+        self.assertFalse(claims["release_qualified"])
+        self.assertEqual(claims["evidence_source"], "fixture")
+        self.assertIn("FIXTURE_VALIDATED", claims["labels"])
+        self.assertIn("HOSTILE_QUALIFICATION_PENDING", claims["labels"])
+        self.assertIn("QUALITY_NOT_ESTABLISHED", claims["labels"])
+        self.assertNotIn("RELEASE_QUALIFIED", claims["labels"])
 
     def test_trial_cli_evaluates_real_frozen_trial(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -384,12 +446,26 @@ class FixtureAndTrialCliTests(unittest.TestCase):
                 capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         payload = json.loads(result.stdout)
-        self.assertEqual(payload["rows"], 150)
+        self.assertEqual(payload["rows"], 450)
         claims = payload["claims"]
         self.assertTrue(claims["preview_ready"])
         self.assertTrue(claims["hostile_ready"])
         self.assertTrue(claims["context_claim"])
         self.assertTrue(claims["quality_claim"])
+        self.assertTrue(claims["release_qualified"])
+        self.assertEqual(claims["evidence_source"], "sealed-trial")
+        self.assertIn("RELEASE_QUALIFIED", claims["labels"])
+        self.assertNotIn("FIXTURE_VALIDATED", claims["labels"])
+
+    def test_trial_cli_rejects_trial_directory_inside_candidate_repo(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            evidence = Path(tmp) / "evidence.json"
+            evidence.write_text(json.dumps({"trial_dir": str(Path.cwd())}), encoding="utf-8")
+            result = subprocess.run(
+                [sys.executable, str(SCRIPT), "--trial", str(evidence)],
+                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("outside the candidate repository", result.stderr)
 
     def test_trial_cli_rejects_fixture_and_incomplete_matrices(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -469,7 +545,11 @@ class FixtureAndTrialCliTests(unittest.TestCase):
         self.assertEqual(allowed.returncode, 0, allowed.stderr)
         claims = json.loads(allowed.stdout)["claims"]
         self.assertFalse(claims["quality_claim"])
+        self.assertFalse(claims["release_qualified"])
+        self.assertEqual(claims["evidence_source"], "policy-only")
         self.assertIn("live-run-not-executed", claims["missing"])
+        self.assertIn("QUALITY_NOT_ESTABLISHED", claims["labels"])
+        self.assertNotIn("RELEASE_QUALIFIED", claims["labels"])
         self.assertEqual(dup.returncode, 2)
         self.assertIn("duplicate JSON key", dup.stderr)
         self.assertEqual(extra.returncode, 2)
