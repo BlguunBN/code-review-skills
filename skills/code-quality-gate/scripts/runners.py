@@ -70,6 +70,7 @@ def runtime_names():
         "db_evidence.py",
         "routing.py",
         "model_adapter.py",
+        "challenge.py",
         "verify-report.py",
         "store.py",
         "runners.py",
@@ -816,6 +817,27 @@ def do_run(args):
                         _step.setdefault("data", {})["outcome"] = "error"
                         _step["data"]["status_note"] = f"v5 bridge mutated shared source: {error}"
                     write_json(run_dir / "state.json", state)
+    _v5_cfg = config.get("v5") if isinstance(config, dict) else None
+    _adapters = (_v5_cfg.get("adapters") if isinstance(_v5_cfg, dict) else None) or []
+    _has_challenger = (any(isinstance(_e, dict) and _e.get("role") == "challenger" for _e in _adapters)
+                       if isinstance(_adapters, list) else False)
+    if not _has_challenger:
+        _material_keys = set()
+        _steps = state.get("steps") if isinstance(state, dict) else None
+        if isinstance(_steps, dict):
+            for _step in _steps.values():
+                if not isinstance(_step, dict):
+                    continue
+                _found = _step.get("findings") or ((_step.get("data") or {}).get("findings")
+                                                    if isinstance(_step.get("data"), dict) else None) or []
+                if not isinstance(_found, list):
+                    continue
+                for _f in _found:
+                    if _findings.is_material(_f):
+                        _fp = _f.get("fingerprint") if isinstance(_f, dict) else None
+                        _material_keys.add(_fp.strip() if isinstance(_fp, str) and _fp.strip() else id(_f))
+        if _material_keys:
+            notes.append(f"{len(_material_keys)} material finding(s) without a challenger adapter; challenge unresolved")
     state["notes"] = notes
     state["preflight"] = found
     write_json(run_dir / "state.json", state)

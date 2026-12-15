@@ -90,6 +90,21 @@ def make_finding(rule, path, symbol, line, title, impact, evidence, remediation,
     return finding
 
 
+def is_material(finding):
+    """True when a finding requires an independent challenge (V5 D3)."""
+    if not isinstance(finding, dict):
+        return False
+    severity = finding.get("severity")
+    if isinstance(severity, str) and severity.strip().lower() in ("high", "critical"):
+        return True
+    if finding.get("blocking") is True:
+        return True
+    try:
+        return bool(gate.blocking(finding))
+    except Exception:  # noqa: BLE001 - malformed findings are not material by gate alone
+        return False
+
+
 def _occurrence_key(item):
     return (item.get("line"), item.get("source"), item.get("native_id") or "")
 

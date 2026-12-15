@@ -54,6 +54,16 @@ def _v5_error_step(job, ctx, message, binding=None):
     return store_step(step, ctx["run_dir"], [log])
 
 
+def challenge_decision(finding, challenge_record, requirement):
+    """Adjudicate one finding against a challenge record (V5 D3).
+
+    Pure delegation to challenge.decide; never mutates the finding or
+    its recorded triage state.
+    """
+    import challenge
+    return challenge.decide(finding, challenge_record, requirement)
+
+
 def run_v5_review(job, ctx, transport, packet):
     import model_adapter
     role = job.get("role") if isinstance(job, dict) and isinstance(job.get("role"), str) and job.get("role") else "v5"
