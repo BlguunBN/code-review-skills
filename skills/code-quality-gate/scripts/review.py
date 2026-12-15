@@ -18,6 +18,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import time
@@ -167,6 +168,14 @@ def dispatch(args):
         return do_triage(args)
     if command == "handoff":
         return do_handoff(args)
+    if command == "history":
+        import history as _history
+        if args.index_run:
+            _history.index_run(Path(args.db), Path(args.index_run), args.repo_id)
+            say(json.dumps(_history.recent(Path(args.db), args.repo_id.strip() if isinstance(args.repo_id, str) else args.repo_id, args.limit), indent=2))
+        else:
+            say(json.dumps(_history.recent(Path(args.db), args.repo_id.strip() if isinstance(args.repo_id, str) else args.repo_id, args.limit), indent=2))
+        return 0
     if command == "verify":
         argv = [sys.executable, str(VERIFIER), "verify", "--repo", str(args.repo), *plan_args(args),
                 str(Path(args.run_dir) / "report.json")]
@@ -297,6 +306,11 @@ def main():
     rep_cmd.add_argument("--format", choices=("md", "json"), default="md")
     rep_cmd.add_argument("--out")
     rep_cmd.add_argument("--json", action="store_true")
+    hist = commands.add_parser("history")
+    hist.add_argument("--db", required=True)
+    hist.add_argument("--repo-id", required=True)
+    hist.add_argument("--index-run")
+    hist.add_argument("--limit", type=int, default=20)
     args = parser.parse_args()
     store.QUIET = bool(getattr(args, "json", False))
     store.ENVELOPE_DONE = False
@@ -313,7 +327,7 @@ def main():
                 rc = dispatch(args)
         else:
             rc = dispatch(args)
-    except (ValueError, OSError, json.JSONDecodeError) as error:
+    except (ValueError, OSError, json.JSONDecodeError, sqlite3.Error) as error:
         if store.QUIET:
             print(json.dumps(build_envelope(args.command, getattr(args, "run_dir", None),
                                             {"execution_status": "invalid",

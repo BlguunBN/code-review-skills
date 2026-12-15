@@ -71,6 +71,7 @@ def runtime_names():
         "routing.py",
         "model_adapter.py",
         "challenge.py",
+        "history.py",
         "verify-report.py",
         "store.py",
         "runners.py",
